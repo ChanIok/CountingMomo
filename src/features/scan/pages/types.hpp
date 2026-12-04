@@ -28,8 +28,6 @@ struct CategoryState {
 // 页面卡片识别所需的原生灰度模板。
 struct PageTemplates {
   cv::Mat hidden_question;
-  cv::Mat owned_corner;
-  cv::Mat unowned_corner;
 };
 
 // 页面扫描会话：跨分类复用的资源、滚轮标定与当前分类采集状态。

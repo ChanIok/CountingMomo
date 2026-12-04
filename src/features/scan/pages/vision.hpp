@@ -10,7 +10,7 @@
 
 namespace features::scan::pages {
 
-// 从指定素材目录加载原生尺寸的灰度模板（问号与左上角拥有状态角标）。
+// 从指定素材目录加载原生尺寸的问号灰度模板。
 auto load_templates(const std::filesystem::path& directory)
     -> std::expected<PageTemplates, core::Error>;
 

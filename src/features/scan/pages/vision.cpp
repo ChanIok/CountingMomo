@@ -16,10 +16,13 @@ constexpr Box shell_left_inner{2, 10, 5, 63};
 constexpr Box shell_top_outer{12, -5, 72, -2};
 constexpr Box shell_top_inner{12, 2, 72, 5};
 constexpr double shell_min_contrast = 20.0;
-// 6×6 左上角菱形角标搜索区（含 ±2px 容差），避开顶端固定亮点与右下物品图案。
-constexpr Box corner_search_rect{5, 5, 15, 15};
-constexpr double corner_max_distance = 0.028;
-constexpr double corner_min_margin = 0.015;
+// 左上角 8×8 角标采样区：未拥有蒙层会压扁区域内的明暗动态范围（p95 - p10）。
+constexpr Box corner_rect{6, 6, 14, 14};
+constexpr double corner_low_quantile = 0.1;
+constexpr double corner_high_quantile = 0.95;
+constexpr double owned_min_contrast = 135.0;
+constexpr double unowned_min_contrast = 70.0;
+constexpr double unowned_max_contrast = 120.0;
 constexpr Box hidden_search_rect{26, 21, 48, 55};
 constexpr double hidden_min_score = 0.9;
 constexpr double content_min_deviation = 3.0;
@@ -62,8 +65,8 @@ auto shifted(Box box, int x, int y) -> Box {
   return {box[0] + x, box[1] + y, box[2] + x, box[3] + y};
 }
 
-// 计算灰度区域像素中位数，用于抑制羊皮纸底纹与局部噪点。
-auto median_luma(const cv::Mat& gray, Box box) -> double {
+// 采样灰度区域全部像素值
+auto sample_pixels(const cv::Mat& gray, Box box) -> std::vector<float> {
   auto roi = gray(rect(box));
   std::vector<float> pixels;
   pixels.reserve(static_cast<std::size_t>(roi.rows) * roi.cols);
@@ -72,7 +75,12 @@ auto median_luma(const cv::Mat& gray, Box box) -> double {
       pixels.push_back(roi.at<std::uint8_t>(row, column));
     }
   }
-  return quantile(std::move(pixels), 0.5);
+  return pixels;
+}
+
+// 计算灰度区域像素中位数，用于抑制羊皮纸底纹与局部噪点。
+auto median_luma(const cv::Mat& gray, Box box) -> double {
+  return quantile(sample_pixels(gray, box), 0.5);
 }
 
 // 检查卡片外框相对外侧羊皮纸背景的灰度落差，用于区分真实卡片与末尾空白槽。
@@ -81,20 +89,21 @@ auto shell_edge_present(const cv::Mat& gray, int x, int y, Box outer, Box inner)
          shell_min_contrast;
 }
 
-// 使用归一化平方差同时约束角标形状与绝对亮度，避免未拥有蒙层在去均值匹配下失真。
-auto match_distance(const cv::Mat& search, const cv::Mat& templ) -> double {
-  cv::Mat response;
-  cv::matchTemplate(search, templ, response, cv::TM_SQDIFF_NORMED);
-  double best = std::numeric_limits<double>::infinity();
-  for (int row = 0; row < response.rows; ++row) {
-    for (int column = 0; column < response.cols; ++column) {
-      double value = response.at<float>(row, column);
-      if (std::isfinite(value)) {
-        best = std::min(best, value);
-      }
-    }
+// 计算左上角角标区的明暗动态范围（p95 - p10），不受角标 1px 偏移或品质微调影响。
+auto corner_contrast(const cv::Mat& gray, int x, int y) -> double {
+  auto pixels = sample_pixels(gray, shifted(corner_rect, x, y));
+  if (pixels.empty()) {
+    return 0.0;
   }
-  return best;
+  std::ranges::sort(pixels);
+  auto at = [&](double fraction) -> double {
+    double position = fraction * (pixels.size() - 1);
+    auto lower_index = static_cast<std::size_t>(position);
+    auto upper_index = std::min(lower_index + 1, pixels.size() - 1);
+    return pixels[lower_index] +
+           (pixels[upper_index] - pixels[lower_index]) * (position - lower_index);
+  };
+  return at(corner_high_quantile) - at(corner_low_quantile);
 }
 
 // 读取单个扫描模板并校验尺寸与灰度方差，避免资源损坏或越界。
@@ -141,25 +150,15 @@ auto scrollbar_visible(const cv::Mat& image) -> bool {
 
 }  // namespace
 
-// 加载页面扫描所需的问号与左上角角标灰度模板
+// 加载页面扫描所需的问号灰度模板
 auto load_templates(const std::filesystem::path& directory)
     -> std::expected<PageTemplates, core::Error> {
   auto hidden_question = load_template(directory / "hidden_question.png", hidden_search_rect);
   if (!hidden_question) {
     return std::unexpected(hidden_question.error());
   }
-  auto owned_corner = load_template(directory / "owned_corner.png", corner_search_rect);
-  if (!owned_corner) {
-    return std::unexpected(owned_corner.error());
-  }
-  auto unowned_corner = load_template(directory / "unowned_corner.png", corner_search_rect);
-  if (!unowned_corner) {
-    return std::unexpected(unowned_corner.error());
-  }
   return PageTemplates{
       .hidden_question = std::move(*hidden_question),
-      .owned_corner = std::move(*owned_corner),
-      .unowned_corner = std::move(*unowned_corner),
   };
 }
 
@@ -190,7 +189,7 @@ auto detect_bottom(const cv::Mat& image) -> BottomResult {
           quantile(std::move(contrasts), 0.5)};
 }
 
-// 读取单页可见卡片拥有状态：尺寸校验 → 外壳判有无 → 6×6 角标双模板或问号匹配得出 0/1 拥有值
+// 读取单页可见卡片拥有状态：尺寸校验 → 外壳判有无 → 左上角标明暗反差或问号匹配得出 0/1 拥有值
 auto read_page(const cv::Mat& image, const Layout& layout, const PageTemplates& templates,
                int phase, bool first_page, BottomResult bottom)
     -> std::expected<Page, core::Error> {
@@ -248,13 +247,9 @@ auto read_page(const cv::Mat& image, const Layout& layout, const PageTemplates& 
       // 提取文字区域灰度图用于接续追踪（不作 OCR）
       sample.name = page.gray(rect(shifted(layout.name_tracking_rect, x, y)));
 
-      auto corner = page.gray(rect(shifted(corner_search_rect, x, y)));
-      double owned_distance = match_distance(corner, templates.owned_corner);
-      double unowned_distance = match_distance(corner, templates.unowned_corner);
-      bool is_owned = owned_distance <= corner_max_distance &&
-                      unowned_distance - owned_distance >= corner_min_margin;
-      bool is_unowned = unowned_distance <= corner_max_distance &&
-                        owned_distance - unowned_distance >= corner_min_margin;
+      double contrast = corner_contrast(page.gray, x, y);
+      bool is_owned = contrast >= owned_min_contrast;
+      bool is_unowned = contrast >= unowned_min_contrast && contrast <= unowned_max_contrast;
       if (is_owned || is_unowned) {
         cv::Scalar mean;
         cv::Scalar deviation;
@@ -271,9 +266,8 @@ auto read_page(const cv::Mat& image, const Layout& layout, const PageTemplates& 
         double score{};
         cv::minMaxLoc(response, nullptr, &score);
         if (!std::isfinite(score) || score < hidden_min_score) {
-          return std::unexpected(
-              core::error("error.vision.ownership_not_ready", y, column + 1,
-                          std::format("{:.4f}/{:.4f}", owned_distance, unowned_distance)));
+          return std::unexpected(core::error("error.vision.ownership_not_ready", y, column + 1,
+                                             std::format("{:.1f}", contrast)));
         }
         // 问号卡片确定未拥有，值记为 0，且后续翻页锚点不采集其空白名称区。
         sample.hidden = true;
