@@ -33,13 +33,20 @@ constexpr std::array<std::array<int, 2>, 8> star_points{{
 constexpr double owned_luma = 211.0;
 constexpr double unowned_luma = 171.0;
 constexpr double max_luma_error = 16.0;
-constexpr std::array<Box, 3> scrollbar_bands{{
+// 避开顶部控件与底部渐隐；中心窄带只覆盖轨道本体，避免背景稀释对比度。
+constexpr std::array<Box, 3> scrollbar_presence_bands{{
+    {935, 200, 937, 3500},
+    {931, 200, 934, 3500},
+    {938, 200, 941, 3500},
+}};
+constexpr double scrollbar_presence_min_contrast = 20.0;
+constexpr std::array<Box, 3> scrollbar_bottom_bands{{
     {932, 3720, 937, 3776},
     {924, 3720, 929, 3776},
     {940, 3720, 945, 3776},
 }};
-constexpr double scrollbar_min_contrast = 25.0;
-constexpr double scrollbar_min_clear_fraction = 0.9;
+constexpr double scrollbar_bottom_min_contrast = 25.0;
+constexpr double scrollbar_bottom_min_clear_fraction = 0.9;
 constexpr int max_anchor_rows = 3;
 constexpr double anchor_min_score = 0.9;
 constexpr double anchor_min_sample_score = 0.8;
@@ -100,39 +107,24 @@ auto star_pixels(const cv::Mat& star) -> cv::Mat {
   return pixels;
 }
 
-// 检查滑动条采样带对比度以判断是否存在垂直滚动条
-auto scrollbar_visible(const cv::Mat& image, const Layout& layout) -> bool {
-  int top = layout.safe_y[0];
-  int bottom = scrollbar_bands[0][3];
-  int window_height = scrollbar_bands[0][3] - scrollbar_bands[0][1];
-  const auto& boxes = scrollbar_bands;
+// 逐行取绝对对比度，避免白色滑块与深色轨道在纵向汇总时抵消。
+auto scrollbar_visible(const cv::Mat& image) -> bool {
   std::array<cv::Mat, 3> bands;
-  // 提取中心滑道、左侧背景与右侧背景三条纵向采样带
   for (int i = 0; i < 3; ++i) {
-    bands[i] = image(cv::Rect(boxes[i][0], top, boxes[i][2] - boxes[i][0], bottom - top));
+    bands[i] = image(rect(scrollbar_presence_bands[i]));
   }
-  std::vector<int> clear_rows;
-  int clear_count = 0;
-  // 沿纵向滑窗分析滑块与背景的对比度，识别滚动条轨迹
-  for (int y = 0; y < bottom - top; ++y) {
+  std::vector<float> contrasts;
+  contrasts.reserve(bands[0].rows);
+  for (int y = 0; y < bands[0].rows; ++y) {
     std::array<double, 3> means;
     for (int i = 0; i < 3; ++i) {
       auto mean = cv::mean(bands[i].row(y));
       means[i] = (mean[0] + mean[1] + mean[2]) / 3;
     }
-    double contrast = means[0] - (means[1] + means[2]) / 2;
-    clear_rows.push_back(contrast >= scrollbar_min_contrast ? 1 : 0);
-    clear_count += clear_rows.back();
-    if (y >= window_height) {
-      clear_count -= clear_rows[y - window_height];
-    }
-    // 当窗口范围内对比度达标行占比超过阈值时判定存在滚动条
-    if (y + 1 >= window_height &&
-        static_cast<double>(clear_count) / window_height >= scrollbar_min_clear_fraction) {
-      return true;
-    }
+    double contrast = std::abs(means[0] - (means[1] + means[2]) / 2);
+    contrasts.push_back(static_cast<float>(contrast));
   }
-  return false;
+  return quantile(std::move(contrasts), 0.5) >= scrollbar_presence_min_contrast;
 }
 
 }  // namespace
@@ -165,7 +157,7 @@ auto load_hidden_question(const std::filesystem::path& path)
 // 检测列表是否触底：分析滚动条底部三条采样带对比度并计算清晰度比例
 auto detect_bottom(const cv::Mat& image) -> BottomResult {
   std::array<std::vector<double>, 3> regions;
-  const auto& boxes = scrollbar_bands;
+  const auto& boxes = scrollbar_bottom_bands;
   // 采样底部滑块区域及左右背景线
   for (int i = 0; i < 3; ++i) {
     auto roi = image(rect(boxes[i]));
@@ -180,12 +172,13 @@ auto detect_bottom(const cv::Mat& image) -> BottomResult {
   for (std::size_t y = 0; y < regions[0].size(); ++y) {
     double contrast = regions[0][y] - (regions[1][y] + regions[2][y]) / 2;
     contrasts.push_back(static_cast<float>(contrast));
-    if (contrast >= scrollbar_min_contrast) {
+    if (contrast >= scrollbar_bottom_min_contrast) {
       ++clear;
     }
   }
   double fraction = static_cast<double>(clear) / contrasts.size();
-  return {fraction >= scrollbar_min_clear_fraction, fraction, quantile(std::move(contrasts), 0.5)};
+  return {fraction >= scrollbar_bottom_min_clear_fraction, fraction,
+          quantile(std::move(contrasts), 0.5)};
 }
 
 // 读取单页可见卡片拥有状态：尺寸校验 → 遍历安全区网格行与列 → 识别问号卡与边框 →
@@ -202,7 +195,7 @@ auto read_page(const cv::Mat& image, const Layout& layout, const cv::Mat& hidden
   page.image = image;
   page.bottom = bottom;
   // 首屏没有滚动条时，按整个分类已在一屏内展示处理。
-  page.single_page = first_page && !bottom.at_bottom && !scrollbar_visible(image, layout);
+  page.single_page = first_page && !bottom.at_bottom && !scrollbar_visible(image);
   // 单屏布局与带滚动条布局的列坐标略有差异，在此切换对应列位置表
   const auto& columns = page.single_page ? layout.columns_without_scrollbar : layout.columns;
   // 转换为灰度图供边框与模板匹配使用
