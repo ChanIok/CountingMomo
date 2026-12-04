@@ -28,7 +28,6 @@ struct Sample {
   int column{};  // 从 1 开始的列号，问号卡同样占用位置。
   int owned{};   // 业务值只有 0 / 1；未就绪的采样不作为页面结果接受。
   bool hidden{};
-  double star_luma{};
   cv::Mat name;  // 文字灰度裁图，只用于接续，不识别名称。
 };
 

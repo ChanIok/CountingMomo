@@ -10,29 +10,19 @@ namespace features::scan::pages {
 
 namespace {
 
-constexpr Box card_bottom_rect{16, 60, 60, 70};
-constexpr Box card_right_rect{62, 20, 71, 60};
-constexpr double card_min_contrast = 20.0;
+// 卡片左侧外框相对羊皮纸背景的采样带（左缘、上缘）；避开缩略图与底部暗角。
+constexpr Box shell_left_outer{-5, 10, -2, 63};
+constexpr Box shell_left_inner{2, 10, 5, 63};
+constexpr Box shell_top_outer{12, -5, 72, -2};
+constexpr Box shell_top_inner{12, 2, 72, 5};
+constexpr double shell_min_contrast = 20.0;
+// 6×6 左上角菱形角标搜索区（含 ±2px 容差），避开顶端固定亮点与右下物品图案。
+constexpr Box corner_search_rect{5, 5, 15, 15};
+constexpr double corner_max_distance = 0.028;
+constexpr double corner_min_margin = 0.015;
 constexpr Box hidden_search_rect{26, 21, 48, 55};
 constexpr double hidden_min_score = 0.9;
 constexpr double content_min_deviation = 3.0;
-constexpr Box star_rect{55, 7, 67, 21};
-// 最右侧星星的核心前景，按 y±1px 位移稳定性贪心选出，排除左侧相邻星星与右侧白色边框；
-// 坐标相对 star_rect。975 张 960 原生卡片 × 3 种位移全部正确分类。
-constexpr std::array<std::array<int, 2>, 8> star_points{{
-    {7, 5},
-    {5, 6},
-    {6, 6},
-    {7, 6},
-    {8, 6},
-    {6, 7},
-    {7, 7},
-    {5, 8},
-}};
-// 已拥有与未拥有亮度来自 960 原生截图标定，容差区间之间保留空隙。
-constexpr double owned_luma = 211.0;
-constexpr double unowned_luma = 171.0;
-constexpr double max_luma_error = 16.0;
 // 避开顶部控件与底部渐隐；中心窄带只覆盖轨道本体，避免背景稀释对比度。
 constexpr std::array<Box, 3> scrollbar_presence_bands{{
     {935, 200, 937, 3500},
@@ -72,39 +62,61 @@ auto shifted(Box box, int x, int y) -> Box {
   return {box[0] + x, box[1] + y, box[2] + x, box[3] + y};
 }
 
-// 计算卡片边框采样带的灰度边缘对比度
-auto frame_contrast(const cv::Mat& gray, int x, int y, Box box, bool horizontal) -> double {
-  // 截取卡片局部边框感兴趣区域
-  auto roi = gray(rect(shifted(box, x, y)));
-  std::vector<float> profile;
-  int length = horizontal ? roi.rows : roi.cols;
-  // 逐线统计中位数像素亮度，构造边缘亮度剖面线
-  for (int index = 0; index < length; ++index) {
-    auto line = horizontal ? roi.row(index) : roi.col(index);
-    std::vector<float> pixels;
-    for (int row = 0; row < line.rows; ++row) {
-      for (int column = 0; column < line.cols; ++column) {
-        pixels.push_back(line.at<std::uint8_t>(row, column));
-      }
+// 计算灰度区域像素中位数，用于抑制羊皮纸底纹与局部噪点。
+auto median_luma(const cv::Mat& gray, Box box) -> double {
+  auto roi = gray(rect(box));
+  std::vector<float> pixels;
+  pixels.reserve(static_cast<std::size_t>(roi.rows) * roi.cols);
+  for (int row = 0; row < roi.rows; ++row) {
+    for (int column = 0; column < roi.cols; ++column) {
+      pixels.push_back(roi.at<std::uint8_t>(row, column));
     }
-    profile.push_back(static_cast<float>(quantile(std::move(pixels), 0.5)));
   }
-  // 计算剖面线内部峰值与两侧边缘基准亮度的对比落差
-  double first_edge_luma = (profile[0] + profile[1]) * 0.5;
-  double last_edge_luma = (profile[length - 2] + profile[length - 1]) * 0.5;
-  return *std::max_element(profile.begin() + 2, profile.end() - 2) -
-         std::min(first_edge_luma, last_edge_luma);
+  return quantile(std::move(pixels), 0.5);
 }
 
-// 只取标定前景像素，避免背景和相邻星星混入拥有状态亮度。
-auto star_pixels(const cv::Mat& star) -> cv::Mat {
-  cv::Mat pixels;
-  for (auto point : star_points) {
-    auto color = star.at<cv::Vec3b>(point[1], point[0]);
-    cv::Mat pixel(1, 1, CV_32FC3, cv::Scalar(color[0], color[1], color[2]));
-    pixels.push_back(pixel);
+// 检查卡片外框相对外侧羊皮纸背景的灰度落差，用于区分真实卡片与末尾空白槽。
+auto shell_edge_present(const cv::Mat& gray, int x, int y, Box outer, Box inner) -> bool {
+  return median_luma(gray, shifted(outer, x, y)) - median_luma(gray, shifted(inner, x, y)) >=
+         shell_min_contrast;
+}
+
+// 使用归一化平方差同时约束角标形状与绝对亮度，避免未拥有蒙层在去均值匹配下失真。
+auto match_distance(const cv::Mat& search, const cv::Mat& templ) -> double {
+  cv::Mat response;
+  cv::matchTemplate(search, templ, response, cv::TM_SQDIFF_NORMED);
+  double best = std::numeric_limits<double>::infinity();
+  for (int row = 0; row < response.rows; ++row) {
+    for (int column = 0; column < response.cols; ++column) {
+      double value = response.at<float>(row, column);
+      if (std::isfinite(value)) {
+        best = std::min(best, value);
+      }
+    }
   }
-  return pixels;
+  return best;
+}
+
+// 读取单个扫描模板并校验尺寸与灰度方差，避免资源损坏或越界。
+auto load_template(const std::filesystem::path& path, Box search_rect)
+    -> std::expected<cv::Mat, core::Error> {
+  auto image = utils::image::load(path);
+  if (!image) {
+    return std::unexpected(image.error());
+  }
+  auto area = rect(search_rect);
+  if (image->cols > area.width || image->rows > area.height) {
+    return std::unexpected(core::error("error.vision.template_too_large"));
+  }
+  cv::Mat gray;
+  cv::cvtColor(*image, gray, cv::COLOR_BGR2GRAY);
+  cv::Scalar mean;
+  cv::Scalar deviation;
+  cv::meanStdDev(gray, mean, deviation);
+  if (deviation[0] < content_min_deviation) {
+    return std::unexpected(core::error("error.vision.empty_template"));
+  }
+  return gray;
 }
 
 // 逐行取绝对对比度，避免白色滑块与深色轨道在纵向汇总时抵消。
@@ -129,29 +141,26 @@ auto scrollbar_visible(const cv::Mat& image) -> bool {
 
 }  // namespace
 
-// 加载问号模板素材：读取图片 → 转灰度 → 校验方差有效性
-auto load_hidden_question(const std::filesystem::path& path)
-    -> std::expected<cv::Mat, core::Error> {
-  // 从磁盘读取问号模板图像
-  auto image = utils::image::load(path);
-  if (!image) {
-    return std::unexpected(image.error());
+// 加载页面扫描所需的问号与左上角角标灰度模板
+auto load_templates(const std::filesystem::path& directory)
+    -> std::expected<PageTemplates, core::Error> {
+  auto hidden_question = load_template(directory / "hidden_question.png", hidden_search_rect);
+  if (!hidden_question) {
+    return std::unexpected(hidden_question.error());
   }
-  // 确保模板未超过卡片预留的搜索框范围
-  auto area = rect(hidden_search_rect);
-  if (image->cols > area.width || image->rows > area.height) {
-    return std::unexpected(core::error("error.vision.question_template_too_large"));
+  auto owned_corner = load_template(directory / "owned_corner.png", corner_search_rect);
+  if (!owned_corner) {
+    return std::unexpected(owned_corner.error());
   }
-  cv::Mat gray;
-  cv::cvtColor(*image, gray, cv::COLOR_BGR2GRAY);
-  cv::Scalar mean;
-  cv::Scalar deviation;
-  // 校验模板图案具有足够的对比方差，避免空白图
-  cv::meanStdDev(gray, mean, deviation);
-  if (deviation[0] < content_min_deviation) {
-    return std::unexpected(core::error("error.vision.empty_question_template"));
+  auto unowned_corner = load_template(directory / "unowned_corner.png", corner_search_rect);
+  if (!unowned_corner) {
+    return std::unexpected(unowned_corner.error());
   }
-  return gray;
+  return PageTemplates{
+      .hidden_question = std::move(*hidden_question),
+      .owned_corner = std::move(*owned_corner),
+      .unowned_corner = std::move(*unowned_corner),
+  };
 }
 
 // 检测列表是否触底：分析滚动条底部三条采样带对比度并计算清晰度比例
@@ -181,9 +190,8 @@ auto detect_bottom(const cv::Mat& image) -> BottomResult {
           quantile(std::move(contrasts), 0.5)};
 }
 
-// 读取单页可见卡片拥有状态：尺寸校验 → 遍历安全区网格行与列 → 识别问号卡与边框 →
-// 提取星星并计算亮度得出 0/1 拥有值
-auto read_page(const cv::Mat& image, const Layout& layout, const cv::Mat& hidden_question,
+// 读取单页可见卡片拥有状态：尺寸校验 → 外壳判有无 → 6×6 角标双模板或问号匹配得出 0/1 拥有值
+auto read_page(const cv::Mat& image, const Layout& layout, const PageTemplates& templates,
                int phase, bool first_page, BottomResult bottom)
     -> std::expected<Page, core::Error> {
   // 严格校验捕获图像尺寸与色彩空间类型
@@ -198,7 +206,7 @@ auto read_page(const cv::Mat& image, const Layout& layout, const cv::Mat& hidden
   page.single_page = first_page && !bottom.at_bottom && !scrollbar_visible(image);
   // 单屏布局与带滚动条布局的列坐标略有差异，在此切换对应列位置表
   const auto& columns = page.single_page ? layout.columns_without_scrollbar : layout.columns;
-  // 转换为灰度图供边框与模板匹配使用
+  // 转换为灰度图供外壳检测与模板匹配使用
   cv::cvtColor(image, page.gray, cv::COLOR_BGR2GRAY);
   int readable_top = first_page ? layout.safe_y[0] : layout.scrolled_safe_top;
   int readable_bottom = bottom.at_bottom ? layout.bottom_safe_y : layout.safe_y[1];
@@ -217,45 +225,36 @@ auto read_page(const cv::Mat& image, const Layout& layout, const cv::Mat& hidden
     // 逐列读取卡片
     for (int column = 0; column < static_cast<int>(columns.size()); ++column) {
       int x = columns[column];
+      // 所有卡片（含问号卡）均具备统一外框；先用左/上外缘区分真实卡片与末尾空白槽。
+      bool left_edge = shell_edge_present(page.gray, x, y, shell_left_outer, shell_left_inner);
+      bool top_edge = shell_edge_present(page.gray, x, y, shell_top_outer, shell_top_inner);
+      if (left_edge != top_edge) {
+        return std::unexpected(core::error("error.vision.card_not_ready", y, column + 1));
+      }
+      if (!left_edge) {
+        if (!bottom.at_bottom && !page.single_page) {
+          return std::unexpected(core::error("error.vision.card_missing", y, column + 1));
+        }
+        empty_tail = true;
+        continue;
+      }
+      if (empty_tail) {
+        return std::unexpected(core::error("error.vision.gap_in_grid"));
+      }
+
       Sample sample;
       sample.column = column + 1;
       // 提取文字区域灰度图用于接续追踪（不作 OCR）
       sample.name = page.gray(rect(shifted(layout.name_tracking_rect, x, y)));
-      auto question = page.gray(rect(shifted(hidden_search_rect, x, y)));
-      // 与问号模板执行归一化相关性匹配
-      cv::Mat response;
-      cv::matchTemplate(question, hidden_question, response, cv::TM_CCOEFF_NORMED);
-      double score{};
-      cv::minMaxLoc(response, nullptr, &score);
-      // 判定是否为未解禁的问号卡片
-      sample.hidden = std::isfinite(score) && score >= hidden_min_score;
-      if (!sample.hidden) {
-        // 普通卡片校验右侧和底侧白色高亮边框是否渲染就绪
-        bool bottom_edge =
-            frame_contrast(page.gray, x, y, card_bottom_rect, true) >= card_min_contrast;
-        bool right_edge =
-            frame_contrast(page.gray, x, y, card_right_rect, false) >= card_min_contrast;
-        // 两条边框就绪状态不一致说明处于滚动动效或未完全加载中，报错等待重采样
-        if (bottom_edge != right_edge) {
-          return std::unexpected(core::error("error.vision.border_not_ready", y, column + 1));
-        }
-        // 若边框缺失且非列表末尾空白，报错中断
-        if (!bottom_edge) {
-          if (!bottom.at_bottom && !page.single_page) {
-            return std::unexpected(core::error("error.vision.border_missing", y, column + 1));
-          }
-          empty_tail = true;
-          continue;
-        }
-      }
-      // 问号本身就是明确占位证据，不要求其具有普通卡片的白色边框。
-      if (empty_tail) {
-        return std::unexpected(core::error("error.vision.gap_in_grid"));
-      }
-      if (sample.hidden) {
-        // 问号卡片确定未拥有，值记为 0
-        sample.owned = 0;
-      } else {
+
+      auto corner = page.gray(rect(shifted(corner_search_rect, x, y)));
+      double owned_distance = match_distance(corner, templates.owned_corner);
+      double unowned_distance = match_distance(corner, templates.unowned_corner);
+      bool is_owned = owned_distance <= corner_max_distance &&
+                      unowned_distance - owned_distance >= corner_min_margin;
+      bool is_unowned = unowned_distance <= corner_max_distance &&
+                        owned_distance - unowned_distance >= corner_min_margin;
+      if (is_owned || is_unowned) {
         cv::Scalar mean;
         cv::Scalar deviation;
         // 校验卡片文字区域是否有对比度（确保不是空白未加载纹理）
@@ -263,20 +262,21 @@ auto read_page(const cv::Mat& image, const Layout& layout, const cv::Mat& hidden
         if (deviation[0] < content_min_deviation) {
           return std::unexpected(core::error("error.vision.content_not_ready", y, column + 1));
         }
-        // 提取右下角星星的前景像素并计算加权平均亮度
-        auto pixels = star_pixels(image(rect(shifted(star_rect, x, y))));
-        auto color = cv::mean(pixels);
-        sample.star_luma = color[0] * 0.114 + color[1] * 0.587 + color[2] * 0.299;
-        // 与已拥有和未拥有的亮度标准区间进行比对
-        bool owned = std::abs(sample.star_luma - owned_luma) <= max_luma_error;
-        bool unowned = std::abs(sample.star_luma - unowned_luma) <= max_luma_error;
-        // 亮度落在灰色过渡地带或两者皆不符，报错等待新帧
-        if (owned == unowned) {
-          return std::unexpected(core::error("error.vision.star_not_ready", y, column + 1,
-                                             std::format("{:.2f}", sample.star_luma)));
+        sample.owned = is_owned ? 1 : 0;
+      } else {
+        auto question = page.gray(rect(shifted(hidden_search_rect, x, y)));
+        cv::Mat response;
+        cv::matchTemplate(question, templates.hidden_question, response, cv::TM_CCOEFF_NORMED);
+        double score{};
+        cv::minMaxLoc(response, nullptr, &score);
+        if (!std::isfinite(score) || score < hidden_min_score) {
+          return std::unexpected(
+              core::error("error.vision.ownership_not_ready", y, column + 1,
+                          std::format("{:.4f}/{:.4f}", owned_distance, unowned_distance)));
         }
-        // 赋予 0/1 业务值
-        sample.owned = owned ? 1 : 0;
+        // 问号卡片确定未拥有，值记为 0，且后续翻页锚点不采集其空白名称区。
+        sample.hidden = true;
+        sample.owned = 0;
       }
       row.cards.push_back(std::move(sample));
     }

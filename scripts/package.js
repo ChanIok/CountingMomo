@@ -57,8 +57,11 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
     );
   }
 
-  if (!fs.existsSync(path.join(root, "resources/scan/hidden_question.png"))) {
-    throw new Error("Question-mark placeholder image not found: resources/scan/hidden_question.png.");
+  for (const name of ["hidden_question.png", "owned_corner.png", "unowned_corner.png"]) {
+    const file = path.join("resources/scan", name);
+    if (!fs.existsSync(path.join(root, file))) {
+      throw new Error(`Scan template image not found: ${file}.`);
+    }
   }
 
   const dist = path.join(root, "dist");

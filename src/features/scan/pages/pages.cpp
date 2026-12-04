@@ -99,7 +99,7 @@ auto wait_page(core::AppState& state, const Page* previous, const Anchor* anchor
       }
     }
     // 按照滚动位移推算的相位，读取安全视野内的所有完整卡片状态
-    auto page = read_page((**frame).bgr, layout, page_state.hidden_question,
+    auto page = read_page((**frame).bgr, layout, page_state.templates,
                           previous ? previous->phase - displacement : layout.first_row_y, !previous,
                           bottom);
     if (!page) {
@@ -253,12 +253,11 @@ auto collect_pages(core::AppState& state) -> std::expected<void, core::Error> {
 
 }  // namespace
 
-// 加载问号模板并初始化页面域资源；失败由动词边界转成扫描中断
+// 加载页面卡片识别模板并初始化页面域资源；失败由动词边界转成扫描中断
 auto begin(core::AppState& state) -> void {
   auto root = runtime::must(state, utils::file::executable_directory());
-  auto question =
-      runtime::must(state, load_hidden_question(root / "resources/scan/hidden_question.png"));
-  state.scan->session.pages.hidden_question = std::move(question);
+  auto templates = runtime::must(state, load_templates(root / "resources/scan"));
+  state.scan->session.pages.templates = std::move(templates);
 }
 
 auto read_all_pages(core::AppState& state) -> std::vector<int> {
