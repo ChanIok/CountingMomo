@@ -53,6 +53,9 @@ auto save(core::AppState& state, Outcome& outcome) -> std::expected<void, core::
   std::optional<core::Error> image_error;
   try {
     if (!image.empty()) {
+      // 仅对诊断副本遮挡 UID，不改动扫描现场帧。
+      image = image.clone();
+      image(cv::Rect(0, 3808, 160, 32)).setTo(cv::Scalar::all(0));
       if (auto saved = utils::image::save_png(directory / "failure.png", image); !saved) {
         image_error = saved.error();
       }
