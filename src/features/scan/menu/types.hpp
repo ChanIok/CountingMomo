@@ -62,7 +62,6 @@ struct MenuState {
   double pixels_per_notch{};  // 滚轮每格像素比率标定值
   std::optional<capture::Frame> last_frame;
   core::Message stage{};
-  bool pointer_parked{};
 };
 
 }  // namespace features::scan::menu

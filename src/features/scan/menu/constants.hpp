@@ -9,8 +9,6 @@ namespace features::scan::menu {
 // 菜单域共享的静态几何定义：视觉推断与导航编排共同使用，960 分辨率实测
 inline constexpr Box menu_rect{120, 57, 186, 485};
 
-inline constexpr Box root_search_rect{120, 63, 186, 469};
-
 inline constexpr std::array<int, 2> outer_scroll_point{153, 84};
 
 inline constexpr int child_row_step = 45;

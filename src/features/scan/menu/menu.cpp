@@ -48,7 +48,7 @@ constexpr int outer_top_tolerance = 8;
 constexpr double wheel_step_interval = 0.017;
 
 constexpr double hover_seconds = 0.15;
-constexpr double click_seconds = 0.12;
+constexpr double park_delay_seconds = 0.12;
 constexpr auto input_check_interval = std::chrono::milliseconds(10);
 
 constexpr int child_target_top_offset = 53;
@@ -76,32 +76,21 @@ auto pause(core::AppState& state, double duration) -> std::expected<void, core::
   }
 }
 
-// 将鼠标移至安全停泊区，避免悬停触发菜单项伪高亮
+// 将鼠标移至安全停泊区，避免悬停触发菜单项放大或伪高亮
 auto park(core::AppState& state) -> std::expected<void, core::Error> {
-  auto& menu = state.scan->session.menu;
-  auto point = park_point;
-  // 移动光标至无交互的空白泊位
-  if (auto ok = window::position_pointer(state, state.scan->session.resources.target,
-                                         {point[0], point[1]});
-      !ok) {
-    return ok;
-  }
-  // 标记鼠标已停放
-  menu.pointer_parked = true;
-  return {};
+  return window::position_pointer(state, state.scan->session.resources.target,
+                                  {park_point[0], park_point[1]});
 }
 
-// 发送点击或多格滚轮输入：定位光标 → 稍作悬停 → 发送输入 → 点击后停放鼠标
+// 发送点击或多格滚轮输入：定位光标 → 稍作悬停 → 发送输入 → 移回泊位
 auto send_input(core::AppState& state, cv::Point point, int notches = 0)
     -> std::expected<std::int64_t, core::Error> {
-  auto& menu = state.scan->session.menu;
   // 移动光标到交互目标点
   if (auto ok =
           window::position_pointer(state, state.scan->session.resources.target, {point.x, point.y});
       !ok) {
     return std::unexpected(ok.error());
   }
-  menu.pointer_parked = false;
   // 短暂等待悬停就位
   if (auto ok = pause(state, hover_seconds); !ok) {
     return std::unexpected(ok.error());
@@ -112,14 +101,12 @@ auto send_input(core::AppState& state, cv::Point point, int notches = 0)
   if (!sent) {
     return std::unexpected(sent.error());
   }
-  // 点击操作后等待并移走鼠标，消除悬停高亮干扰
-  if (!notches) {
-    if (auto ok = pause(state, click_seconds); !ok) {
-      return std::unexpected(ok.error());
-    }
-    if (auto ok = park(state); !ok) {
-      return std::unexpected(ok.error());
-    }
+  // 等待输入生效后移走鼠标，消除悬停高亮与悬停放大干扰
+  if (auto ok = pause(state, park_delay_seconds); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (auto ok = park(state); !ok) {
+    return std::unexpected(ok.error());
   }
   // 记录输入完成时刻的时间戳
   return capture::source_time();
@@ -128,7 +115,6 @@ auto send_input(core::AppState& state, cv::Point point, int notches = 0)
 // 逐格拆分发送滚轮消息，防止游戏点击命中表与滚动画面脱节
 auto send_wheel_steps(core::AppState& state, cv::Point point, int notches)
     -> std::expected<std::int64_t, core::Error> {
-  auto& menu = state.scan->session.menu;
   // 校验滚轮步数合法性
   if (notches == 0 || notches < -window::max_wheel_notches || notches > window::max_wheel_notches) {
     return std::unexpected(core::error("error.window.invalid_wheel_amount"));
@@ -139,7 +125,6 @@ auto send_wheel_steps(core::AppState& state, cv::Point point, int notches)
       !ok) {
     return std::unexpected(ok.error());
   }
-  menu.pointer_parked = false;
   // 短暂等待悬停就位
   if (auto ok = pause(state, hover_seconds); !ok) {
     return std::unexpected(ok.error());
@@ -156,6 +141,13 @@ auto send_wheel_steps(core::AppState& state, cv::Point point, int notches)
         return std::unexpected(ok.error());
       }
     }
+  }
+  // 等待最后一格滚轮生效后移走鼠标，消除悬停放大干扰
+  if (auto ok = pause(state, park_delay_seconds); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (auto ok = park(state); !ok) {
+    return std::unexpected(ok.error());
   }
   // 记录输入完成时刻的时间戳
   return capture::source_time();
@@ -218,7 +210,7 @@ auto calibrate_wheel(core::AppState& state, cv::Point point) -> std::expected<do
   auto positions_of = [](const cv::Mat& image, const Positions& reference) -> Positions {
     Positions result;
     for (const auto& item : reference) {
-      if (auto match = locate(image, *item.first, root_search_rect)) {
+      if (auto match = locate(image, *item.first, menu_rect)) {
         result.emplace_back(item.first, match->point.y);
       }
     }
@@ -252,12 +244,12 @@ auto calibrate_wheel(core::AppState& state, cv::Point point) -> std::expected<do
   Positions before;
   for (const auto& group : menu.catalog.groups) {
     if (group.entry) {
-      if (auto match = locate(menu.last_frame->bgr, *group.entry, root_search_rect)) {
+      if (auto match = locate(menu.last_frame->bgr, *group.entry, menu_rect)) {
         before.emplace_back(&*group.entry, match->point.y);
       }
     }
     for (const auto& icon : group.categories) {
-      if (auto match = locate(menu.last_frame->bgr, icon, root_search_rect)) {
+      if (auto match = locate(menu.last_frame->bgr, icon, menu_rect)) {
         before.emplace_back(&icon, match->point.y);
       }
     }
@@ -289,7 +281,7 @@ auto calibrate_wheel(core::AppState& state, cv::Point point) -> std::expected<do
       [&before](const cv::Mat& image) {
         int matched = 0;
         for (const auto& [icon, y] : before) {
-          if (auto match = locate(image, *icon, root_search_rect);
+          if (auto match = locate(image, *icon, menu_rect);
               match && std::abs(match->point.y - y) <= calibration_shift_tolerance) {
             ++matched;
           }
@@ -299,10 +291,6 @@ auto calibrate_wheel(core::AppState& state, cv::Point point) -> std::expected<do
       "error.navigation.calibration_failed");
   if (!restored) {
     return std::unexpected(restored.error());
-  }
-  // 停放鼠标消除悬停高亮
-  if (auto parked = park(state); !parked) {
-    return std::unexpected(parked.error());
   }
   // 计算回程位移并校验往返一致性与比率合理性
   int up_shift = -median_shift(after_down, positions_of(menu.last_frame->bgr, after_down));
@@ -465,7 +453,7 @@ auto seek(core::AppState& state, const Group& group, const Icon& icon, int direc
                       core::text_key(std::format("group.{}", group.definition->id))));
     }
     // 计算当前搜索视口边界
-    auto area = child ? bounds(group, *layout) : std::optional{root_search_rect};
+    auto area = child ? bounds(group, *layout) : std::optional{menu_rect};
     if (!area) {
       // 子视口因父入口偏移导致超出边界时，尝试对齐父入口恢复视口
       if (child && !retried_bounds) {
@@ -550,7 +538,7 @@ constexpr std::array<IconDefinition, 7> clothing_categories{{
     {"shoes", 37},
 }};
 
-constexpr std::array<IconDefinition, 15> accessories_categories{{
+constexpr std::array<IconDefinition, 16> accessories_categories{{
     {"hair_accessories", 29},
     {"headwear", 29},
     {"earrings", 29},
@@ -566,6 +554,7 @@ constexpr std::array<IconDefinition, 15> accessories_categories{{
     {"arm_decorations", 29},
     {"handhelds", 29},
     {"body_paint", 29},
+    {"shapeshifting_accessories", 32},
 }};
 
 constexpr std::array<IconDefinition, 5> makeup_categories{{
@@ -794,7 +783,7 @@ auto open_group(core::AppState& state, const Group& group) -> std::expected<void
   return align_parent(state, group);
 }
 
-// 切换至指定分类：滚动定位图标 → 停放鼠标防伪高光 → 点击选中并确认生效
+// 切换至指定分类：滚动定位图标 → 点击选中并确认生效
 auto visit(core::AppState& state, const Group& group, const Icon& icon)
     -> std::expected<void, core::Error> {
   auto& menu = state.scan->session.menu;
@@ -806,28 +795,6 @@ auto visit(core::AppState& state, const Group& group, const Icon& icon)
   menu.stage = core::message("navigation.stage.selecting",
                              core::text_key(std::format("group.{}", group.definition->id)),
                              core::text_key(std::format("category.{}", icon.definition->id)));
-  // 若光标不在泊位，先移走鼠标以消除悬停伪高光，并重新校准目标坐标
-  if (!menu.pointer_parked) {
-    if (auto parked = park(state); !parked) {
-      return parked;
-    }
-    // 等待鼠标停放后的画面稳定
-    auto frame = wait_navigation(state, capture::source_time());
-    if (!frame) {
-      return std::unexpected(frame.error());
-    }
-    // 依据停放后的稳定帧重新推算目标坐标
-    auto flat = gray_float(menu.last_frame->bgr);
-    auto layout = infer_root_layout(state, menu.last_frame->bgr, flat);
-    std::optional<cv::Point> refreshed;
-    if (layout) {
-      refreshed = target_point(group, icon, menu.last_frame->bgr, *layout, false);
-    }
-    if (!refreshed) {
-      return std::unexpected(core::error("error.navigation.target_lost_after_park"));
-    }
-    match->point = *refreshed;
-  }
   // 若目标未处于选中状态，发送点击并等待高亮确认
   if (!selected(state, group, icon, menu.last_frame->bgr)) {
     auto sent = send_input(state, match->point);

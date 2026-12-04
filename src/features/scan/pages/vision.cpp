@@ -209,7 +209,8 @@ auto read_page(const cv::Mat& image, const Layout& layout, const PageTemplates& 
   // 转换为灰度图供外壳检测与模板匹配使用
   cv::cvtColor(image, page.gray, cv::COLOR_BGR2GRAY);
   int readable_top = first_page ? layout.safe_y[0] : layout.scrolled_safe_top;
-  int readable_bottom = bottom.at_bottom ? layout.bottom_safe_y : layout.safe_y[1];
+  int readable_bottom =
+      (bottom.at_bottom || page.single_page) ? layout.bottom_safe_y : layout.safe_y[1];
   int row_step = layout.row_step;
   int card_height = layout.card_size[1];
   // 计算当前滚动相位对齐的首行 Y 坐标

@@ -16,11 +16,10 @@ namespace {
 constexpr double match_threshold = 0.8;
 constexpr double match_margin = 0.05;
 constexpr double selection_contrast = 3.0;
+constexpr double signal_smooth_sigma = 0.8;
 constexpr double signal_blur_sigma = 2.0;
-constexpr int layout_min_anchors = 2;
 constexpr double layout_highlight_contrast = 20.0;
 constexpr double layout_highlight_ratio = 1.5;
-constexpr int child_origin_min_anchors = 2;
 
 }  // namespace
 
@@ -38,16 +37,18 @@ auto gray_float(const cv::Mat& pixels) -> cv::Mat {
   return result;
 }
 
-// 提取图标高频边缘特征信号：原图减去高斯模糊低频图
+// 提取图标带通边缘特征信号：轻度平滑抑制亚像素相位抖动后再减去低频背景
 auto icon_signal(const cv::Mat& image) -> cv::Mat {
   cv::Mat value;
+  cv::Mat smoothed;
   cv::Mat blurred;
   cv::Mat result;
-  // 转为浮点灰度并做高斯模糊
+  // 转为浮点灰度并分别做轻度平滑与低频高斯模糊
   gray(image).convertTo(value, CV_32F);
+  cv::GaussianBlur(value, smoothed, {0, 0}, signal_smooth_sigma);
   cv::GaussianBlur(value, blurred, {0, 0}, signal_blur_sigma);
-  // 差分提取高频纹理并截断负值
-  cv::subtract(value, blurred, result);
+  // 带通差分提取稳定纹理并截断负值
+  cv::subtract(smoothed, blurred, result);
   cv::max(result, 0, result);
   return result;
 }
@@ -205,7 +206,7 @@ auto vote_origin(std::vector<int> origins, int min_anchors) -> std::optional<int
   return median;
 }
 
-// 检验父入口下方是否可见已展开的子项列表：匹配子项图标 → 投票原点
+// 检验父入口下方是否可见已展开的子项列表：任意子项图标命中即视为展开
 auto child_list_visible(const Group& group, const cv::Mat& image, int parent_y) -> bool {
   const int top = std::max(parent_y + child_top_offset, menu_rect[1]);
   const int viewport_bottom = parent_y + accessories_viewport_height - next_parent_bottom_inset -
@@ -216,19 +217,9 @@ auto child_list_visible(const Group& group, const cv::Mat& image, int parent_y) 
     return false;
   }
   const Box area{child_search_x[0], top, child_search_x[1], bottom};
-  const int count = static_cast<int>(group.categories.size());
-  std::vector<int> origins;
-  // 依次匹配子项图标推算原点并投票
-  for (int k = 0; k < count; ++k) {
-    const int index = (k + 1) % count;
-    if (auto match = locate(image, group.categories[index], area, true)) {
-      origins.push_back(match->point.y - index * child_row_step);
-      if (vote_origin(origins, child_origin_min_anchors)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return std::ranges::any_of(group.categories, [&](const Icon& icon) {
+    return locate(image, icon, area, true).has_value();
+  });
 }
 
 // 推算外层整列排布及当前选中行：定位可见图标 → 投票原点 → 量取高亮行
@@ -240,12 +231,12 @@ auto infer_root_layout(const core::AppState& state, const cv::Mat& image, const 
   for (int row = 1; row < static_cast<int>(root_offsets.size()); ++row) {
     const auto* icon = find_icon(catalog, root_ids[row]);
     if (icon) {
-      if (auto match = locate(image, *icon, root_search_rect)) {
+      if (auto match = locate(image, *icon, menu_rect)) {
         anchors.emplace_back(row, match->point.y);
       }
     }
   }
-  if (anchors.size() < layout_min_anchors) {
+  if (anchors.empty()) {
     return {};
   }
   const int makeup_row = static_cast<int>(root_offsets.size()) - 1;
@@ -259,51 +250,41 @@ auto infer_root_layout(const core::AppState& state, const cv::Mat& image, const 
       stable_origins.push_back(y - root_offsets[row]);
     }
   }
+  const int accessories_row = root_row_of("accessories");
+  const auto* accessories = find_group(catalog, "accessories");
+  auto has_expanded_children = [&](int candidate_origin) -> bool {
+    return accessories && accessories_row >= 0 &&
+           child_list_visible(*accessories, image,
+                              candidate_origin + root_offsets[accessories_row]);
+  };
   int origin{};
   bool expanded{};
-  // 优先用稳定行投票推算原点
-  if (auto voted = vote_origin(std::move(stable_origins), layout_min_anchors)) {
-    origin = *voted;
-    const int accessories_row = root_row_of("accessories");
-    if (const auto* accessories = find_group(catalog, "accessories");
-        accessories && accessories_row >= 0) {
-      expanded = child_list_visible(*accessories, image, origin + root_offsets[accessories_row]);
+  if (!stable_origins.empty()) {
+    // 命中 1 个稳定行即可定位，命中多个时仍要求彼此在容差内一致
+    int required = std::min(2, static_cast<int>(stable_origins.size()));
+    auto voted = vote_origin(std::move(stable_origins), required);
+    if (!voted) {
+      return {};
     }
-    // 备选判据：若子列表未匹配成功，通过妆容行是否下移兜底判定展开态
+    origin = *voted;
+    expanded = has_expanded_children(origin);
     if (!expanded && makeup_y) {
       expanded = *makeup_y - origin > expanded_makeup_midpoint;
     }
   } else {
-    // 稳定行不足时，分别按折叠与展开两种候选排布投票
-    int best_count{};
-    for (bool candidate : {false, true}) {
-      std::vector<int> origins;
-      for (const auto& [row, y] : anchors) {
-        origins.push_back(y - root_offset(row, candidate));
-      }
-      std::ranges::sort(origins);
-      int median = origins[origins.size() / 2];
-      int count = static_cast<int>(std::ranges::count_if(origins, [median](int value) {
-        return std::abs(value - median) <= layout_anchor_tolerance;
-      }));
-      if (count > best_count) {
-        best_count = count;
-        origin = median;
-        expanded = candidate;
-      }
-    }
-    if (best_count < layout_min_anchors) {
-      return {};
-    }
+    // 仅命中妆容行时，通过展开态位置下方是否存在饰品子列表区分折叠与展开
+    int expanded_origin = *makeup_y - expanded_makeup_offset;
+    expanded = has_expanded_children(expanded_origin);
+    origin = expanded ? expanded_origin : *makeup_y - root_offsets[makeup_row];
   }
   // 生成整列所有行的推算坐标
   RootLayout layout{.origin = origin, .expanded = expanded};
   for (int row = 0; row < static_cast<int>(root_offsets.size()); ++row) {
     layout.points[row] = cv::Point{outer_scroll_point[0], origin + root_offset(row, expanded)};
   }
-  // 逐行检测高亮边框信号，找出最高亮行
-  double best = layout_highlight_contrast;
-  double second{};
+  // 逐行检测高亮边框信号，找出最高亮行与次高亮行
+  double best = -std::numeric_limits<double>::infinity();
+  double second = -std::numeric_limits<double>::infinity();
   for (int row = 0; row < static_cast<int>(root_offsets.size()); ++row) {
     double value = highlight_signal(flat, layout.points[row], false);
     if (value > best) {
@@ -314,8 +295,9 @@ auto infer_root_layout(const core::AppState& state, const cv::Mat& image, const 
       second = value;
     }
   }
-  // 校验最高亮相比次高亮的优势比例，无明显赢家判为未选中
-  if (layout.highlighted < 0 || best < second * layout_highlight_ratio) {
+  // 校验最低对比度以及最高亮相比次高亮的优势比例，无明显赢家判为未选中
+  if (layout.highlighted < 0 || best < layout_highlight_contrast ||
+      best < std::max(0.0, second) * layout_highlight_ratio) {
     layout.highlighted = -1;
   }
   return layout;
@@ -325,7 +307,7 @@ auto infer_root_layout(const core::AppState& state, const cv::Mat& image, const 
 auto bounds(const Group& group, const RootLayout& layout) -> std::optional<Box> {
   // 根分组直接使用默认搜索框
   if (!group.entry) {
-    return root_search_rect;
+    return menu_rect;
   }
   int row = root_row_of(group.entry->definition->id);
   if (row < 0) {
@@ -370,8 +352,12 @@ auto child_origin(const Group& group, const cv::Mat& image, const Box& area) -> 
       origins.push_back(match->point.y - i * child_row_step);
     }
   }
-  // 投票得出子视口原点
-  return vote_origin(std::move(origins), child_origin_min_anchors);
+  if (origins.empty()) {
+    return {};
+  }
+  // 命中 1 个子项即可定位，命中多个时仍要求彼此在容差内一致
+  int required = std::min(2, static_cast<int>(origins.size()));
+  return vote_origin(std::move(origins), required);
 }
 
 // 推算目标分类或分组图标在当前画面中的中心坐标

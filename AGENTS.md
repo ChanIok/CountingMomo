@@ -14,7 +14,7 @@ This file provides guidance to AI when working with code in this repository.
 
 ## Project Overview
 
-CountingMomo (盘点吧大喵) is a Windows-only collection status scanner for the game "Infinity Nikki" (无限暖暖). It automates compendium scanning (美鸭梨 → 博物图鉴 → 检索) across 27 categories by switching categories, scrolling pages, and detecting card ownership states to export structured boolean (0/1) arrays paired with game item database IDs.
+CountingMomo (盘点吧大喵) is a Windows-only collection status scanner for the game "Infinity Nikki" (无限暖暖). It automates compendium scanning (美鸭梨 → 博物图鉴 → 检索) across 28 categories by switching categories, scrolling pages, and detecting card ownership states to export structured boolean (0/1) arrays paired with game item database IDs.
 
 Technology Stack: Pure C++23 native Win32 desktop application with Direct2D, DirectWrite, DirectComposition, and Windows.Graphics.Capture (WGC) + Direct3D 11.
 

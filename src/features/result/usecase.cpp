@@ -23,7 +23,7 @@ auto copy(core::AppState& state) -> void {
   if (scan::running(state) || !state.result->last_success) {
     return;
   }
-  // 将 27 个分类的 0/1 数组序列化为紧凑 JSON
+  // 将 28 个分类的 0/1 数组序列化为紧凑 JSON
   auto json = features::result::serialize(state.result->last_success->categories);
   auto copied = json ? utils::clipboard::write_text(state.main_window->hwnd, *json)
                      : std::expected<void, core::Error>(std::unexpected(json.error()));
