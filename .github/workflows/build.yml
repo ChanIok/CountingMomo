@@ -14,7 +14,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2025
+    # 固定使用 VS 2022，避开 VS 2026 / MSVC 14.52 编译 reflect-cpp 时的 C3539 回归。
+    runs-on: windows-2022
     timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
