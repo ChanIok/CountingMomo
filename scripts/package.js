@@ -18,7 +18,7 @@ function main() {
   if (windowsVersion.split(".")[3] !== "0") throw new Error("CountingMomo assemblyIdentity version must end in .0.");
   const version = versionParts.slice(0, 3).join(".");
 
-  const exe = path.join(root, "build/windows/x64/release/CountingMomo.exe");
+  const exe = path.join(root, "target/release/CountingMomo.exe");
   if (!fs.existsSync(exe)) throw new Error("Release executable not found. Run 'pnpm run build --release' first.");
 
   const versionResult = spawnSync(

@@ -10,7 +10,7 @@
 
 - **纯视觉识别**：纯屏幕捕获与视觉检测，不读写游戏内存
 
-- **轻量原生**：纯 C++ 构建，GPU 加速画面捕获，打包仅约 1 MB
+- **轻量原生**：纯 Rust 构建，GPU 加速画面捕获，无外部 CV 依赖，打包体积小巧
 
 ## 使用方法
 
@@ -36,13 +36,14 @@
 开发规范与架构说明见 [AGENTS.md](AGENTS.md)。
 
 ```powershell
-pnpm run build --release     # 构建 Release
+pnpm run build --release     # 构建 Release 并同步资源
 pnpm run package             # 打包便携 zip
+cargo test                   # 运行单元测试
 ```
 
 ## 技术栈
 
-C++23 · clang-cl · xmake · OpenCV · reflect-cpp · Win32 · Direct2D · Direct3D 11 · Windows.Graphics.Capture
+Rust 2024 · windows-rs · serde · Win32 · Direct2D · DirectWrite · DirectComposition · Direct3D 11 · Windows.Graphics.Capture · WIC
 
 ## 许可证
 

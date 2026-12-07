@@ -8,16 +8,16 @@
   "scripts": {
     "prepare": "husky",
     "build": "node scripts/build.js",
-    "build:cpp": "xmake build -y CountingMomo",
-    "generate:locales": "node scripts/generate-locales.js",
+    "build:rust": "cargo build --bin CountingMomo",
+    "test": "cargo test",
     "package": "node scripts/package.js",
-    "format:cpp": "node scripts/format-cpp.js"
+    "format": "cargo fmt"
   },
   "devDependencies": {
     "husky": "^9.1.7",
     "lint-staged": "^16.2.4"
   },
   "lint-staged": {
-    "src/**/*.{cpp,hpp}": "node scripts/format-cpp.js --files"
+    "src/**/*.rs": "rustfmt --edition 2024"
   }
 }

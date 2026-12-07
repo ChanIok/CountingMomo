@@ -8,9 +8,9 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game comp
 
 - **Fully Automated**: Automatically switches clothing categories and scrolls through pages to scan.
 
-- **Vision-Based**: Pure screen capture and visual detection — no reading to game memory.
+- **Vision-Based**: Pure screen capture and visual detection - no reading game memory.
 
-- **Lightweight & Native**: Built entirely in C++ with GPU-accelerated frame capture, packaged at roughly 1 MB.
+- **Lightweight & Native**: Built entirely in Rust with GPU-accelerated frame capture and zero external CV dependencies.
 
 ## Getting Started
 
@@ -36,13 +36,14 @@ The exported data maps category keys to `[0, 1]` arrays (`1` for owned, `0` for 
 For architecture and development guidelines, see [AGENTS.md](AGENTS.md).
 
 ```powershell
-pnpm run build --release     # Build Release
+pnpm run build --release     # Build Release and sync resources
 pnpm run package             # Package portable zip
+cargo test                   # Run unit tests
 ```
 
 ## Tech Stack
 
-C++23 · clang-cl · xmake · vcpkg · OpenCV · reflect-cpp · Win32 · Direct2D · Direct3D 11 · Windows.Graphics.Capture · Node.js
+Rust 2024 · windows-rs · serde · Win32 · Direct2D · DirectWrite · DirectComposition · Direct3D 11 · Windows.Graphics.Capture · WIC
 
 ## License
 
