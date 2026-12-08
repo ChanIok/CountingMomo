@@ -1,11 +1,8 @@
-# xmake 本机配置、构建及分发产物
-/.xmake/
-/.xmake-global/
-/build/
+# Cargo 构建及分发产物
+/target/
 /dist/
-/compile_commands.json
 
-# 扫描结果、裁图证据及本地实验材料
+# 扫描索引、扫描结果、裁图证据及本地实验材料
 /data/
 /results/
 /temp/
@@ -34,5 +31,3 @@ __pycache__/
 *.user
 Thumbs.db
 Desktop.ini
-
-# 保留 xmake-requires.lock、布局 JSON、扫描素材和实验标注 JSON

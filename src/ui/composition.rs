@@ -1,0 +1,483 @@
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1DeviceContext, ID2D1Factory1,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionDevice,
+    IDCompositionEffectGroup, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, HDC, InvalidateRect,
+};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, IsIconic, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
+};
+use windows::core::{BOOL, Error as WinError, Interface};
+use windows_numerics::Matrix3x2;
+
+use crate::core::{AppState, Error, arg, error_with};
+use crate::ui::button;
+use crate::ui::shared_render_resources;
+
+pub struct Node {
+    pub visual: Option<IDCompositionVisual2>,
+    pub effect: Option<IDCompositionEffectGroup>,
+    pub from: f32,
+    pub to: f32,
+    pub duration: f64,
+    pub started: i64,
+    pub pulsing: bool,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            visual: None,
+            effect: None,
+            from: 1.0,
+            to: 1.0,
+            duration: 0.0,
+            started: 0,
+            pulsing: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Layer {
+    pub node: Node,
+    pub surface: Option<IDCompositionSurface>,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+}
+
+#[derive(Default)]
+pub struct Host {
+    pub target: Option<IDCompositionTarget>,
+    pub root: Node,
+    pub content: Layer,
+}
+
+fn comp_err(err: WinError) -> Error {
+    error_with(
+        "error.ui.composition_failed",
+        vec![arg(format!("{:08X}", err.code().0 as u32))],
+    )
+}
+
+fn checked<T>(res: windows::core::Result<T>) -> Result<T, Error> {
+    res.map_err(comp_err)
+}
+
+fn ensure_effect(state: &AppState, node: &mut Node) -> Result<(), Error> {
+    if node.effect.is_some() {
+        return Ok(());
+    }
+    let comp = state
+        .shared_render_resources
+        .borrow()
+        .composition
+        .clone()
+        .unwrap();
+    let replacement = checked(unsafe { comp.CreateEffectGroup() })?;
+    checked(unsafe { node.visual.as_ref().unwrap().SetEffect(&replacement) })?;
+    node.effect = Some(replacement);
+    Ok(())
+}
+
+struct SurfaceGuard<'a> {
+    surface: &'a IDCompositionSurface,
+    context: Option<ID2D1DeviceContext>,
+    open: bool,
+}
+
+impl Drop for SurfaceGuard<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.context = None;
+            let _ = unsafe { self.surface.EndDraw() };
+        }
+    }
+}
+
+fn current_opacity(node: &Node, now: i64) -> f32 {
+    if node.duration <= 0.0 {
+        return node.to;
+    }
+    let mut frequency = 1i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut frequency);
+    }
+    let elapsed = (now - node.started) as f64 / frequency as f64;
+    let t = (elapsed / node.duration).clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    node.to + (node.from - node.to) * (remaining * remaining * remaining) as f32
+}
+
+pub fn initialize(state: &AppState) -> Result<(), Error> {
+    if state.shared_render_resources.borrow().composition.is_some() {
+        return Ok(());
+    }
+
+    let created = (|| -> windows::core::Result<shared_render_resources::State> {
+        let mut d3d = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+        }
+        let d3d = d3d.unwrap();
+        let factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let dxgi: IDXGIDevice = d3d.cast()?;
+        let d2d = unsafe { factory.CreateDevice(&dxgi)? };
+        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let composition: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(&d2d)? };
+        Ok(shared_render_resources::State {
+            d3d: Some(d3d),
+            factory: Some(factory),
+            d2d: Some(d2d),
+            write: Some(write),
+            composition: Some(composition),
+        })
+    })();
+
+    match created {
+        Ok(resources) => {
+            *state.shared_render_resources.borrow_mut() = resources;
+            Ok(())
+        }
+        Err(err) => {
+            *state.shared_render_resources.borrow_mut() = shared_render_resources::State::default();
+            Err(comp_err(err))
+        }
+    }
+}
+
+pub fn attach(
+    state: &AppState,
+    node: &mut Node,
+    parent: Option<&IDCompositionVisual2>,
+) -> Result<(), Error> {
+    if node.visual.is_some() {
+        return Ok(());
+    }
+    let comp = state
+        .shared_render_resources
+        .borrow()
+        .composition
+        .clone()
+        .unwrap();
+    let visual = checked(unsafe { comp.CreateVisual() })?;
+    if let Some(parent) = parent {
+        checked(unsafe { parent.AddVisual(&visual, false, None) })?;
+    }
+    node.visual = Some(visual);
+    Ok(())
+}
+
+pub fn create(state: &AppState, host: &mut Host, hwnd: HWND) -> Result<(), Error> {
+    if host.target.is_some() {
+        return Ok(());
+    }
+    initialize(state)?;
+    attach(state, &mut host.root, None)?;
+    let comp = state
+        .shared_render_resources
+        .borrow()
+        .composition
+        .clone()
+        .unwrap();
+    let target = checked(unsafe { comp.CreateTargetForHwnd(hwnd, true) })?;
+    let root_visual = host.root.visual.as_ref().unwrap().clone();
+    checked(unsafe { target.SetRoot(&root_visual) })?;
+    host.target = Some(target);
+    attach(state, &mut host.content.node, Some(&root_visual))
+}
+
+pub fn draw<F>(
+    state: &AppState,
+    layer: &mut Layer,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    paint: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&ID2D1DeviceContext, Matrix3x2),
+{
+    let width = width.max(1);
+    let height = height.max(1);
+
+    if layer.surface.is_none() || layer.width != width || layer.height != height || layer.dpi != dpi
+    {
+        let comp = state
+            .shared_render_resources
+            .borrow()
+            .composition
+            .clone()
+            .unwrap();
+        let replacement = checked(unsafe {
+            comp.CreateSurface(
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+        })?;
+        checked(unsafe { layer.node.visual.as_ref().unwrap().SetContent(&replacement) })?;
+        layer.surface = Some(replacement);
+        layer.width = width;
+        layer.height = height;
+        layer.dpi = dpi;
+    }
+
+    let surface = layer.surface.as_ref().unwrap();
+    let mut offset = POINT::default();
+    let context: ID2D1DeviceContext = checked(unsafe { surface.BeginDraw(None, &mut offset) })?;
+    let mut guard = SurfaceGuard {
+        surface,
+        context: Some(context),
+        open: true,
+    };
+
+    {
+        let ctx = guard.context.as_ref().unwrap();
+        let scale = 96.0 / dpi as f32;
+        let origin = Matrix3x2::translation(offset.x as f32 * scale, offset.y as f32 * scale);
+        unsafe {
+            ctx.SetDpi(dpi as f32, dpi as f32);
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            ctx.SetTransform(&origin);
+            ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        paint(ctx, origin);
+    }
+
+    // Release D2D context before calling EndDraw on the DirectComposition surface.
+    guard.context = None;
+    guard.open = false;
+    checked(unsafe { surface.EndDraw() })
+}
+
+pub fn place(node: &Node, x: f32, y: f32, clip: D2D_RECT_F) -> Result<(), Error> {
+    let visual = node.visual.as_ref().unwrap();
+    checked(unsafe { visual.SetOffsetX2(x) })?;
+    checked(unsafe { visual.SetOffsetY2(y) })?;
+    checked(unsafe { visual.SetClip2(&clip) })?;
+    Ok(())
+}
+
+pub fn animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    enabled.as_bool()
+}
+
+pub fn opacity(
+    state: &AppState,
+    node: &mut Node,
+    value: f32,
+    mut duration: f64,
+) -> Result<(), Error> {
+    if !animations_enabled() {
+        duration = 0.0;
+    }
+    if !node.pulsing && node.to == value && (duration > 0.0 || node.duration == 0.0) {
+        return Ok(());
+    }
+    ensure_effect(state, node)?;
+
+    let mut now = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut now);
+    }
+    let from = current_opacity(node, now);
+    let effect = node.effect.as_ref().unwrap();
+
+    if duration <= 0.0 {
+        duration = 0.0;
+        checked(unsafe { effect.SetOpacity2(value) })?;
+    } else {
+        let comp = state
+            .shared_render_resources
+            .borrow()
+            .composition
+            .clone()
+            .unwrap();
+        let animation = checked(unsafe { comp.CreateAnimation() })?;
+        let delta = value - from;
+        let time = duration as f32;
+        checked(unsafe { animation.SetAbsoluteBeginTime(now) })?;
+        checked(unsafe {
+            animation.AddCubic(
+                0.0,
+                from,
+                3.0 * delta / time,
+                -3.0 * delta / (time * time),
+                delta / (time * time * time),
+            )
+        })?;
+        checked(unsafe { animation.End(duration, value) })?;
+        checked(unsafe { effect.SetOpacity(&animation) })?;
+    }
+
+    node.from = from;
+    node.to = value;
+    node.duration = duration;
+    node.started = now;
+    node.pulsing = false;
+    Ok(())
+}
+
+pub fn pulse(state: &AppState, node: &mut Node, active: bool) -> Result<(), Error> {
+    let active = active && animations_enabled();
+    if !active {
+        return opacity(state, node, 1.0, 0.0);
+    }
+    if node.pulsing {
+        return Ok(());
+    }
+    ensure_effect(state, node)?;
+
+    let comp = state
+        .shared_render_resources
+        .borrow()
+        .composition
+        .clone()
+        .unwrap();
+    let animation = checked(unsafe { comp.CreateAnimation() })?;
+    checked(unsafe { animation.AddSinusoidal(0.0, 0.65, 0.35, 0.64, 90.0) })?;
+    checked(unsafe { node.effect.as_ref().unwrap().SetOpacity(&animation) })?;
+    node.pulsing = true;
+    Ok(())
+}
+
+pub fn commit(state: &AppState) -> Result<(), Error> {
+    let comp = state
+        .shared_render_resources
+        .borrow()
+        .composition
+        .clone()
+        .unwrap();
+    checked(unsafe { comp.Commit() })
+}
+
+pub fn recover(state: &AppState) -> Result<bool, Error> {
+    let lost = {
+        let shared = state.shared_render_resources.borrow();
+        let Some(d3d) = &shared.d3d else {
+            return Ok(false);
+        };
+        let mut lost = unsafe { d3d.GetDeviceRemovedReason() }.is_err();
+        if let Some(comp) = &shared.composition
+            && let Ok(device) = comp.cast::<IDCompositionDevice>()
+            && let Ok(valid) = unsafe { device.CheckDeviceState() }
+            && !valid.as_bool()
+        {
+            lost = true;
+        }
+        lost
+    };
+    if !lost {
+        return Ok(false);
+    }
+
+    let (main_hwnd, status_hwnd, release_capture) = {
+        let mut main = state.main_window.borrow_mut();
+        let mut status = state.status_window.borrow_mut();
+        let captured = unsafe { GetCapture() };
+        let button_capture = !captured.0.is_null()
+            && ((captured == main.hwnd && main.buttons.pressed != button::Action::None)
+                || (captured == status.hwnd && status.buttons.pressed != button::Action::None));
+        main.buttons.pressed = button::Action::None;
+        status.buttons.pressed = button::Action::None;
+        (main.hwnd, status.hwnd, button_capture)
+    };
+    if release_capture {
+        let _ = unsafe { ReleaseCapture() };
+    }
+
+    {
+        let mut main = state.main_window.borrow_mut();
+        let mut status = state.status_window.borrow_mut();
+        main.buttons = button::State::default();
+        main.composition = Host::default();
+        status.buttons = button::State::default();
+        status.indicator = Layer::default();
+        status.composition = Host::default();
+    }
+    *state.shared_render_resources.borrow_mut() = shared_render_resources::State::default();
+
+    initialize(state)?;
+
+    let (invalidate_main, invalidate_status) = {
+        let mut main = state.main_window.borrow_mut();
+        let mut status = state.status_window.borrow_mut();
+        main.redraw = true;
+        main.repaint_buttons = true;
+        status.redraw = true;
+        status.repaint_buttons = true;
+        main.graphics_failed = false;
+        status.graphics_failed = false;
+        (
+            !main_hwnd.0.is_null() && !unsafe { IsIconic(main_hwnd) }.as_bool(),
+            !status_hwnd.0.is_null() && status.visible,
+        )
+    };
+
+    if invalidate_main {
+        let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
+    }
+    if invalidate_status {
+        let _ = unsafe { InvalidateRect(Some(status_hwnd), None, false) };
+    }
+
+    Ok(true)
+}
+
+pub fn clear_backing(hwnd: HWND, dc: HDC) {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    let brush = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
+    let _ = unsafe { FillRect(dc, &client, brush) };
+}

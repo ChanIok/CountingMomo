@@ -18,7 +18,7 @@ function main() {
   if (windowsVersion.split(".")[3] !== "0") throw new Error("CountingMomo assemblyIdentity version must end in .0.");
   const version = versionParts.slice(0, 3).join(".");
 
-  const exe = path.join(root, "build/windows/x64/release/CountingMomo.exe");
+  const exe = path.join(root, "target/release/CountingMomo.exe");
   if (!fs.existsSync(exe)) throw new Error("Release executable not found. Run 'pnpm run build --release' first.");
 
   const versionResult = spawnSync(
@@ -57,8 +57,9 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
     );
   }
 
-  if (!fs.existsSync(path.join(root, "resources/scan/hidden_question.png"))) {
-    throw new Error("Question-mark placeholder image not found: resources/scan/hidden_question.png.");
+  const catalogPath = path.join(root, "data/catalog.bin");
+  if (!fs.existsSync(catalogPath)) {
+    throw new Error("Scan catalog not found: data/catalog.bin.");
   }
 
   const dist = path.join(root, "dist");
@@ -68,11 +69,10 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
   const staging = fs.mkdtempSync(path.join(dist, ".package-"));
   try {
     const directory = path.join(staging, "CountingMomo");
-    fs.mkdirSync(path.join(directory, "resources"), { recursive: true });
+    const dataDir = path.join(directory, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
     fs.copyFileSync(exe, path.join(directory, "CountingMomo.exe"));
-    for (const name of ["scan", "categories"]) {
-      fs.cpSync(path.join(root, "resources", name), path.join(directory, "resources", name), { recursive: true });
-    }
+    fs.copyFileSync(catalogPath, path.join(dataDir, "catalog.bin"));
 
     const temporaryZip = path.join(staging, zipName);
     // 路径通过环境变量传入，不拼接到 PowerShell 命令中；压缩目录本身以保留顶层文件夹。

@@ -1,6 +1,8 @@
 name: Build Release
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish_release:
@@ -14,9 +16,8 @@ permissions:
 
 jobs:
   build:
-    # 固定使用 VS 2022，避开 VS 2026 / MSVC 14.52 编译 reflect-cpp 时的 C3539 回归。
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
       release_tag: ${{ steps.version.outputs.release_tag }}
@@ -25,8 +26,6 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    env:
-      XMAKE_GLOBALDIR: ${{ github.workspace }}/.xmake-global
 
     steps:
       - name: Checkout
@@ -66,24 +65,25 @@ jobs:
           runtime: node@24
           install: false
 
-      - name: Setup xmake
-        uses: xmake-io/github-action-setup-xmake@v1
-        with:
-          xmake-version: '3.1.2'
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache xmake/vcpkg dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            .xmake-global
-            build/.packages/v
-          key: ${{ runner.os }}-${{ runner.arch }}-msvc-release-xmake-${{ hashFiles('xmake.lua', 'xmake-requires.lock', '.github/workflows/build.yml') }}
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
-      - name: Configure Release with MSVC
-        run: xmake f -p windows -a x64 -m release --toolchain=msvc -y
+      - name: Download scan catalog
+        run: |
+          New-Item -ItemType Directory -Force -Path data | Out-Null
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o data/catalog.bin "https://nuan5.pro/assets/data/counting-momo-catalog.bin"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download scan catalog."
+          }
+
+      - name: Run tests
+        run: cargo test
 
       - name: Build CountingMomo
-        run: pnpm run build:cpp
+        run: pnpm run build --release
 
       - name: Package portable ZIP
         run: pnpm run package
@@ -100,7 +100,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: CountingMomo-Symbols
-          path: build/windows/x64/release/CountingMomo.pdb
+          path: target/release/CountingMomo.pdb
           if-no-files-found: error
 
   release:
