@@ -55,7 +55,7 @@ cargo test
 cargo fmt
 ```
 
-`build.rs` automatically validates and compiles `src/locales/*.json` into `$OUT_DIR/texts.rs`, validates the version in `resources/app.manifest`, and compiles/embeds `resources/app.rc` (manifest, icon, and version info).
+`build.rs` automatically validates and compiles `src/locales/*.json` into `$OUT_DIR/texts.rs`, validates the version in `resources/app.manifest`, compiles/embeds `resources/app.rc` (manifest, icon, and version info), and configures Hybrid CRT linkage on MSVC (statically linked VC runtime + dynamically linked OS Universal CRT, paired with `.cargo/config.toml`).
 
 Pre-commit hooks are managed by husky and run `rustfmt --edition 2024` on staged `.rs` files.
 

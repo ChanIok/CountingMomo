@@ -17,6 +17,31 @@ fn main() {
 
     generate_locales();
     compile_windows_resources(&version, &version_numeric);
+    configure_hybrid_crt();
+}
+
+fn configure_hybrid_crt() {
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+
+    // Statically link the VC runtime and startup code while dynamically linking
+    // the OS-provided Universal CRT so the binary does not depend on VCRUNTIME140.dll.
+    for lib in [
+        "libvcruntimed.lib",
+        "vcruntime.lib",
+        "vcruntimed.lib",
+        "libcmtd.lib",
+        "msvcrt.lib",
+        "msvcrtd.lib",
+        "libucrt.lib",
+        "libucrtd.lib",
+    ] {
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:{lib}");
+    }
+    println!("cargo:rustc-link-arg=/DEFAULTLIB:libcmt.lib");
+    println!("cargo:rustc-link-arg=/DEFAULTLIB:libvcruntime.lib");
+    println!("cargo:rustc-link-arg=/DEFAULTLIB:ucrt.lib");
 }
 
 fn parse_manifest_version(path: &Path) -> (String, String) {
