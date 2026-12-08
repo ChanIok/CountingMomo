@@ -38,6 +38,7 @@ pub fn start(state: &AppState) {
     };
 
     let selected = state.window.borrow().selected.clone();
+    let custom_window = selected.is_some();
     let game = match selected {
         Some(info) => {
             if window::is_valid_selection(&info) {
@@ -64,9 +65,13 @@ pub fn start(state: &AppState) {
 
     control::register_hotkey(state);
 
+    let mode = state.scan.borrow().mode;
     let request = Request {
+        mode,
+        custom_window,
         hwnd: game,
         diagnostic_root: root.join("data/diagnostics"),
+        debug_diagnostics: state.settings.borrow().values.debug_diagnostics,
         stop_key: state.settings.borrow().values.stop_key,
         hotkey_enabled: state.scan.borrow().hotkey_registered,
     };
@@ -81,7 +86,7 @@ pub fn start(state: &AppState) {
     {
         let mut mw = state.main_window.borrow_mut();
         mw.notice = Error::default();
-        mw.copied = false;
+        mw.copied_mode = None;
         mw.page = main_window::Page::Main;
         mw.scroll_y = 0.0;
         mw.wheel_delta = 0;
@@ -103,6 +108,7 @@ pub fn start(state: &AppState) {
         let mut scan = state.scan.borrow_mut();
         scan.phase = Phase::Failed;
         scan.message = err;
+        scan.save_current_session();
     } else {
         let hwnd = state.main_window.borrow().hwnd;
         let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
@@ -124,26 +130,33 @@ pub fn consume_updates(state: &AppState) {
     let result = job::consume(state);
     if let Some(outcome) = result {
         control::release_hotkey(state);
+        let outcome_mode = outcome.mode;
+        let next_phase = match outcome.status {
+            Phase::Completed => Phase::Completed,
+            Phase::Stopped => Phase::Stopped,
+            _ => Phase::Failed,
+        };
         {
             let mut scan = state.scan.borrow_mut();
-            scan.diagnostic = outcome.diagnostic.clone();
-            scan.message = outcome.message.clone();
+            let slot = &mut scan.sessions[outcome_mode.index()];
+            slot.phase = next_phase;
+            slot.diagnostic = outcome.diagnostic.clone();
+            slot.message = outcome.message.clone();
+            if scan.mode == outcome_mode {
+                scan.phase = next_phase;
+                scan.diagnostic = outcome.diagnostic.clone();
+                scan.message = outcome.message.clone();
+            }
         }
-        if !outcome.warning.is_empty() {
+        if !outcome.warning.is_empty() && outcome.status != Phase::Completed {
             let mut mw = state.main_window.borrow_mut();
             mw.notice = outcome.warning.clone();
             mw.notice_until = Some(Instant::now() + Duration::from_secs(30));
         }
         if outcome.status == Phase::Completed {
-            state.scan.borrow_mut().phase = Phase::Completed;
-            state.result.borrow_mut().last_success = Some(outcome);
-        } else {
-            state.scan.borrow_mut().phase = if outcome.status == Phase::Stopped {
-                Phase::Stopped
-            } else {
-                Phase::Failed
-            };
+            state.result.borrow_mut().set(outcome);
         }
+        state.status_window.borrow_mut().mode = outcome_mode;
 
         if state.main_window.borrow().closing {
             main_window::close(state);

@@ -3,8 +3,46 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::core::Error;
-use crate::features::result::Categories;
+use crate::features::result::ExportData;
 use crate::vision::GrayImage;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    #[default]
+    Compendium,
+    Sketches,
+    Rejuvenate,
+}
+
+impl ScanMode {
+    pub const COUNT: usize = 3;
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Compendium => 0,
+            Self::Sketches => 1,
+            Self::Rejuvenate => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compendium => "compendium",
+            Self::Sketches => "sketches",
+            Self::Rejuvenate => "rejuvenate",
+        }
+    }
+
+    pub fn from_str_opt(value: &str) -> Option<Self> {
+        match value {
+            "compendium" => Some(Self::Compendium),
+            "sketches" => Some(Self::Sketches),
+            "rejuvenate" => Some(Self::Rejuvenate),
+            _ => None,
+        }
+    }
+}
 
 /// `[left, top, right, bottom]` in native pixels, half-open on right/bottom.
 pub type BoxRect = [i32; 4];
@@ -120,10 +158,11 @@ pub struct CategorySummary {
 
 #[derive(Debug, Clone, Default)]
 pub struct Outcome {
+    pub mode: ScanMode,
     pub status: Phase,
     pub message: Error,
     pub warning: Error,
-    pub categories: Categories,
+    pub export: ExportData,
     pub summaries: Vec<CategorySummary>,
     pub diagnostic: PathBuf,
     pub elapsed_seconds: f64,

@@ -4,9 +4,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::Vector2;
@@ -89,6 +90,7 @@ fn draw_text_impl(
     alignment: Alignment,
     font_family: PCWSTR,
     single_line: bool,
+    semibold: bool,
 ) {
     let write = match state.shared_render_resources.borrow().write.clone() {
         Some(w) => w,
@@ -99,11 +101,16 @@ fn draw_text_impl(
     } else {
         w!("en-US")
     };
+    let weight = if semibold {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
     let Ok(format) = (unsafe {
         write.CreateTextFormat(
             font_family,
             None,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            weight,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
@@ -148,6 +155,53 @@ fn draw_text_impl(
     }
 }
 
+pub fn measure_text_width(
+    state: &AppState,
+    value: &str,
+    size: f32,
+    semibold: bool,
+    font_family: PCWSTR,
+) -> f32 {
+    let write = match state.shared_render_resources.borrow().write.clone() {
+        Some(w) => w,
+        None => return 0.0,
+    };
+    let locale = if i18n::current(state) == Language::ZhCn {
+        w!("zh-CN")
+    } else {
+        w!("en-US")
+    };
+    let weight = if semibold {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let Ok(format) = (unsafe {
+        write.CreateTextFormat(
+            font_family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            locale,
+        )
+    }) else {
+        return 0.0;
+    };
+    let _ = unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) };
+    let utf16 = to_utf16(value);
+    let Ok(layout) = (unsafe { write.CreateTextLayout(&utf16, &format, 4096.0, 128.0) }) else {
+        return 0.0;
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+        metrics.widthIncludingTrailingWhitespace.ceil()
+    } else {
+        0.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn text(
     state: &AppState,
@@ -169,6 +223,32 @@ pub fn text(
         alignment,
         font_family,
         false,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn text_semibold(
+    state: &AppState,
+    target: &ID2D1DeviceContext,
+    value: &str,
+    rect: D2D_RECT_F,
+    size: f32,
+    color: D2D1_COLOR_F,
+    alignment: Alignment,
+    font_family: PCWSTR,
+) {
+    draw_text_impl(
+        state,
+        target,
+        value,
+        rect,
+        size,
+        color,
+        alignment,
+        font_family,
+        false,
+        true,
     );
 }
 
@@ -192,6 +272,32 @@ pub fn text_single_line(
         color,
         alignment,
         font_family,
+        true,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn text_single_line_semibold(
+    state: &AppState,
+    target: &ID2D1DeviceContext,
+    value: &str,
+    rect: D2D_RECT_F,
+    size: f32,
+    color: D2D1_COLOR_F,
+    alignment: Alignment,
+    font_family: PCWSTR,
+) {
+    draw_text_impl(
+        state,
+        target,
+        value,
+        rect,
+        size,
+        color,
+        alignment,
+        font_family,
+        true,
         true,
     );
 }

@@ -12,7 +12,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::core::i18n::{self, Language};
 use crate::core::{AppState, Error, arg, error, error_with, with_detail};
-use crate::features::scan;
+use crate::features::scan::{self, ScanMode};
 use crate::ui::main_window;
 use crate::utils::file;
 use crate::utils::string::{path_utf8, to_wide_os};
@@ -23,12 +23,20 @@ fn default_stop_key() -> i32 {
     10
 }
 
+fn default_mode() -> String {
+    ScanMode::Compendium.as_str().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub theme: String,
     pub language: Option<String>,
     #[serde(default = "default_stop_key")]
     pub stop_key: i32,
+    #[serde(default)]
+    pub debug_diagnostics: bool,
+    #[serde(default = "default_mode")]
+    pub mode: String,
 }
 
 impl Default for Settings {
@@ -37,6 +45,8 @@ impl Default for Settings {
             theme: "system".to_string(),
             language: None,
             stop_key: 10,
+            debug_diagnostics: false,
+            mode: default_mode(),
         }
     }
 }
@@ -65,6 +75,7 @@ pub fn initialize(state: &AppState) -> Result<(), Error> {
                     .as_deref()
                     .is_none_or(|lang| matches!(lang, "zh-CN" | "en-US"))
                 && (1..=11).contains(&s.stop_key)
+                && ScanMode::from_str_opt(&s.mode).is_some()
         });
         if valid {
             state.settings.borrow_mut().values = parsed.unwrap();
@@ -73,6 +84,10 @@ pub fn initialize(state: &AppState) -> Result<(), Error> {
             mw.notice = error("error.settings.invalid");
             mw.notice_until = Some(Instant::now() + Duration::from_secs(12));
         }
+    }
+
+    if let Some(mode) = ScanMode::from_str_opt(&state.settings.borrow().values.mode) {
+        state.scan.borrow_mut().mode = mode;
     }
 
     let configured_lang = state.settings.borrow().values.language.clone();
@@ -95,6 +110,9 @@ pub fn save(state: &AppState) {
         let s = state.settings.borrow();
         (s.path.clone(), s.values.clone())
     };
+    if path.as_os_str().is_empty() {
+        return;
+    }
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
@@ -178,6 +196,31 @@ pub fn set_stop_key(state: &AppState, key: i32) {
     main_window::refresh(state);
 }
 
+pub fn toggle_debug_diagnostics(state: &AppState) {
+    {
+        let mut settings = state.settings.borrow_mut();
+        settings.values.debug_diagnostics = !settings.values.debug_diagnostics;
+    }
+    save(state);
+    main_window::refresh(state);
+}
+
+pub fn set_mode(state: &AppState, mode: ScanMode) {
+    let key = mode.as_str();
+    let changed = {
+        let mut settings = state.settings.borrow_mut();
+        if settings.values.mode == key {
+            false
+        } else {
+            settings.values.mode = key.to_string();
+            true
+        }
+    };
+    if changed {
+        save(state);
+    }
+}
+
 pub fn open_repository(state: &AppState) {
     let hwnd = state.main_window.borrow().hwnd;
     let result = unsafe {
@@ -205,10 +248,16 @@ mod tests {
         assert_eq!(parsed.theme, "dark");
         assert_eq!(parsed.language, None);
         assert_eq!(parsed.stop_key, 10);
+        assert!(!parsed.debug_diagnostics);
+        assert_eq!(parsed.mode, "compendium");
 
-        let parsed2: Settings =
-            serde_json::from_str(r#"{"theme":"light","language":"zh-CN","stop_key":5}"#).unwrap();
+        let parsed2: Settings = serde_json::from_str(
+            r#"{"theme":"light","language":"zh-CN","stop_key":5,"debug_diagnostics":true,"mode":"rejuvenate"}"#,
+        )
+        .unwrap();
         assert_eq!(parsed2.language.as_deref(), Some("zh-CN"));
         assert_eq!(parsed2.stop_key, 5);
+        assert!(parsed2.debug_diagnostics);
+        assert_eq!(parsed2.mode, "rejuvenate");
     }
 }

@@ -19,8 +19,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
@@ -565,6 +566,43 @@ pub fn prepare(
     Err(error("error.window.resize_timeout"))
 }
 
+/// Attach to an existing window without altering its size, position, or borders.
+pub fn prepare_keep_current(ctrl: &ScanControl, hwnd: HWND, timeout: f64) -> Result<Target, Error> {
+    if control::stop_requested(ctrl) {
+        return Err(error("error.scan.stopped"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+    }
+    while unsafe { IsIconic(hwnd) }.as_bool() {
+        if control::stop_requested(ctrl) {
+            return Err(error("error.scan.stopped"));
+        }
+        if Instant::now() >= deadline {
+            return Err(error("error.window.restore_timeout"));
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let actual = geometry(hwnd)?;
+    if actual.width < 640 || actual.height < 360 {
+        return Err(error("error.vision.capture_size_mismatch"));
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return Err(error("error.window.process_exited"));
+    }
+    Ok(Target {
+        hwnd,
+        pid,
+        width: actual.width,
+        height: actual.height,
+    })
+}
+
 pub fn check(ctrl: &ScanControl, target: &Target, foreground: bool) -> Result<(), Error> {
     if control::stop_requested(ctrl) {
         return Err(error("error.scan.cancelled"));
@@ -680,6 +718,39 @@ pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
     Err(error("error.window.scroll_region_obscured"))
 }
 
+pub fn primary_monitor_height() -> i32 {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
+        (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1)
+    } else {
+        1080
+    }
+}
+
+pub fn is_point_accessible(target: &Target, point: POINT) -> bool {
+    let Ok(size) = geometry(target.hwnd) else {
+        return false;
+    };
+    if point.x < 0 || point.y < 0 || point.x >= target.width || point.y >= target.height {
+        return false;
+    }
+    let screen = POINT {
+        x: size.origin.x + point.x,
+        y: size.origin.y + point.y,
+    };
+    let on_monitor = !unsafe { MonitorFromPoint(screen, MONITOR_DEFAULTTONULL) }.is_invalid();
+    if !on_monitor {
+        return false;
+    }
+    let hit = unsafe { WindowFromPoint(screen) };
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    root == target.hwnd
+}
+
 pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
     check(ctrl, target, true)?;
     let size = geometry(target.hwnd)?;
@@ -736,36 +807,114 @@ pub fn wheel(ctrl: &ScanControl, target: &Target, notches: i32) -> Result<(), Er
     Ok(())
 }
 
+pub fn scroll_with_hover(
+    ctrl: &ScanControl,
+    target: &Target,
+    point: POINT,
+    notches: i32,
+    park: Option<POINT>,
+) -> Result<(), Error> {
+    if !(1..=MAX_WHEEL_NOTCHES).contains(&notches) {
+        return Err(error("error.window.invalid_scroll_amount"));
+    }
+    position_pointer(ctrl, target, point)?;
+    thread::sleep(Duration::from_millis(60));
+    wheel(ctrl, target, notches)?;
+    if let Some(park_pt) = park {
+        thread::sleep(Duration::from_millis(50));
+        let _ = position_pointer(ctrl, target, park_pt);
+    }
+    Ok(())
+}
+
 pub fn click(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
     check(ctrl, target, true)?;
-    let inputs = [
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_LEFTDOWN,
-                    ..Default::default()
-                },
+    let down = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_LEFTDOWN,
+                ..Default::default()
             },
         },
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_LEFTUP,
-                    ..Default::default()
-                },
+    };
+    let up = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_LEFTUP,
+                ..Default::default()
             },
         },
-    ];
-    let count = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if count == 2 {
-        return Ok(());
+    };
+    if unsafe { SendInput(&[down], size_of::<INPUT>() as i32) } != 1 {
+        return Err(win_op_error("window.operation.click"));
     }
-    if count == 1 {
-        let _ = unsafe { SendInput(&inputs[1..], size_of::<INPUT>() as i32) };
+    // Hold across multiple frames so the game registers press before release even at 30-60 FPS.
+    thread::sleep(Duration::from_millis(55));
+    if unsafe { SendInput(&[up], size_of::<INPUT>() as i32) } != 1 {
+        return Err(win_op_error("window.operation.click"));
     }
-    Err(win_op_error("window.operation.click"))
+    Ok(())
+}
+
+pub fn click_at(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
+    position_pointer(ctrl, target, point)?;
+    // Wait for button hover state to settle before clicking.
+    thread::sleep(Duration::from_millis(140));
+    click(ctrl, target)?;
+    // Keep the cursor over the button until release finishes so moving away does not cancel it.
+    thread::sleep(Duration::from_millis(110));
+    Ok(())
+}
+
+pub fn click_and_park(
+    ctrl: &ScanControl,
+    target: &Target,
+    point: POINT,
+    park: Option<POINT>,
+) -> Result<(), Error> {
+    click_at(ctrl, target, point)?;
+    if let Some(park_pt) = park {
+        let _ = position_pointer(ctrl, target, park_pt);
+    }
+    Ok(())
+}
+
+pub fn press_key(ctrl: &ScanControl, target: &Target, vk: u16) -> Result<(), Error> {
+    check(ctrl, target, true)?;
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let down = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: KEYBD_EVENT_FLAGS(0),
+                ..Default::default()
+            },
+        },
+    };
+    let up = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: KEYEVENTF_KEYUP,
+                ..Default::default()
+            },
+        },
+    };
+    if unsafe { SendInput(&[down], size_of::<INPUT>() as i32) } != 1 {
+        return Err(win_op_error("window.operation.send_input"));
+    }
+    // Hold across a few frames so the game's input loop reliably registers the key press.
+    thread::sleep(Duration::from_millis(50));
+    if unsafe { SendInput(&[up], size_of::<INPUT>() as i32) } != 1 {
+        return Err(win_op_error("window.operation.send_input"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -15,31 +15,105 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
+use serde::Serialize;
+
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg, error, error_with, with_detail};
-use crate::features::scan::{self, Outcome};
+use crate::features::scan::{self, Outcome, ScanMode};
 use crate::ui::{main_window, status_window};
 use crate::utils::string::{to_utf16, to_wide_os};
 use crate::utils::{clipboard, file};
 
 pub type Categories = BTreeMap<String, Vec<i32>>;
 
+#[derive(Debug, Clone)]
+pub enum ExportData {
+    Compendium(Categories),
+    Sketches(Vec<u32>),
+    Levels(BTreeMap<String, u8>),
+}
+
+impl Default for ExportData {
+    fn default() -> Self {
+        Self::Compendium(Categories::new())
+    }
+}
+
+#[derive(Serialize)]
+struct CompendiumExport<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    version: u8,
+    categories: &'a Categories,
+}
+
+#[derive(Serialize)]
+struct SketchesExport<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    version: u8,
+    sketches: &'a [u32],
+}
+
+#[derive(Serialize)]
+struct LevelsExport<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    version: u8,
+    clothes: &'a BTreeMap<String, u8>,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
-    pub last_success: Option<Outcome>,
+    pub outcomes: [Option<Outcome>; ScanMode::COUNT],
 }
 
-pub fn serialize(categories: &Categories) -> Result<String, Error> {
-    serde_json::to_string(categories)
-        .map_err(|err| with_detail(error("error.result.serialize_failed"), err.to_string()))
+impl State {
+    pub fn get(&self, mode: ScanMode) -> Option<&Outcome> {
+        self.outcomes[mode.index()].as_ref()
+    }
+
+    pub fn set(&mut self, outcome: Outcome) {
+        let idx = outcome.mode.index();
+        self.outcomes[idx] = Some(outcome);
+    }
 }
 
-pub fn write(path: &Path, categories: &Categories) -> Result<(), Error> {
+pub fn serialize(data: &ExportData) -> Result<String, Error> {
+    let serialized = match data {
+        ExportData::Compendium(categories) => serde_json::to_string(&CompendiumExport {
+            kind: "compendium",
+            version: 1,
+            categories,
+        }),
+        ExportData::Sketches(sketches) => serde_json::to_string(&SketchesExport {
+            kind: "sketches",
+            version: 1,
+            sketches,
+        }),
+        ExportData::Levels(clothes) => serde_json::to_string(&LevelsExport {
+            kind: "levels",
+            version: 1,
+            clothes,
+        }),
+    };
+    serialized.map_err(|err| with_detail(error("error.result.serialize_failed"), err.to_string()))
+}
+
+pub fn default_filename(mode: ScanMode) -> &'static str {
+    match mode {
+        ScanMode::Compendium => "counting-momo-compendium.json",
+        ScanMode::Sketches => "counting-momo-sketches.json",
+        ScanMode::Rejuvenate => "counting-momo-levels.json",
+    }
+}
+
+pub fn write(path: &Path, data: &ExportData) -> Result<(), Error> {
     let mut temp_os = path.as_os_str().to_os_string();
     temp_os.push(".tmp");
     let temporary = PathBuf::from(temp_os);
 
-    let json = serialize(categories)?;
+    let json = serialize(data)?;
     file::write(&temporary, &json)?;
 
     let src_wide = to_wide_os(temporary.as_os_str());
@@ -60,20 +134,28 @@ pub fn write(path: &Path, categories: &Categories) -> Result<(), Error> {
 }
 
 pub fn copy(state: &AppState) {
+    let mode = state.scan.borrow().mode;
+    copy_mode(state, mode);
+}
+
+pub fn copy_mode(state: &AppState, mode: ScanMode) {
     if scan::running(state) {
         return;
     }
     let json = {
         let res = state.result.borrow();
-        let Some(last) = &res.last_success else {
+        let Some(last) = res.get(mode) else {
             return;
         };
-        serialize(&last.categories)
+        serialize(&last.export)
     };
     let hwnd = state.main_window.borrow().hwnd;
     let copied = json.and_then(|text| clipboard::write_text(hwnd, &text));
 
-    state.main_window.borrow_mut().copied = copied.is_ok();
+    {
+        let mut mw = state.main_window.borrow_mut();
+        mw.copied_mode = copied.is_ok().then_some(mode);
+    }
     match copied {
         Ok(()) => {
             {
@@ -92,7 +174,8 @@ pub fn copy(state: &AppState) {
 }
 
 pub fn save(state: &AppState) {
-    if scan::running(state) || state.result.borrow().last_success.is_none() {
+    let mode = state.scan.borrow().mode;
+    if scan::running(state) || state.result.borrow().get(mode).is_none() {
         return;
     }
 
@@ -104,7 +187,7 @@ pub fn save(state: &AppState) {
     filter.push(0);
 
     let mut path_buf = vec![0u16; 32768];
-    let default_name: Vec<u16> = "result.json".encode_utf16().collect();
+    let default_name: Vec<u16> = default_filename(mode).encode_utf16().collect();
     path_buf[..default_name.len()].copy_from_slice(&default_name);
 
     let mut dialog = OPENFILENAMEW {
@@ -139,14 +222,60 @@ pub fn save(state: &AppState) {
 
     let saved = {
         let res = state.result.borrow();
-        let Some(last) = &res.last_success else {
+        let Some(last) = res.get(mode) else {
             return;
         };
-        write(&dest, &last.categories)
+        write(&dest, &last.export)
     };
     if let Err(write_err) = saved {
         let mut err = error("error.result.save_failed");
         err.related.push(write_err);
         main_window::notify(state, err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializes_typed_versioned_exports_for_all_modes() {
+        let mut categories = Categories::new();
+        categories.insert("hair".to_string(), vec![0, 1]);
+        let compendium: serde_json::Value =
+            serde_json::from_str(&serialize(&ExportData::Compendium(categories)).unwrap()).unwrap();
+        assert_eq!(compendium["type"], "compendium");
+        assert_eq!(compendium["version"], 1);
+        assert_eq!(compendium["categories"]["hair"], serde_json::json!([0, 1]));
+
+        let sketches: serde_json::Value =
+            serde_json::from_str(&serialize(&ExportData::Sketches(vec![10, 20])).unwrap()).unwrap();
+        assert_eq!(sketches["type"], "sketches");
+        assert_eq!(sketches["version"], 1);
+        assert_eq!(sketches["sketches"], serde_json::json!([10, 20]));
+
+        let mut clothes = BTreeMap::new();
+        clothes.insert("100".to_string(), 11);
+        let levels: serde_json::Value =
+            serde_json::from_str(&serialize(&ExportData::Levels(clothes)).unwrap()).unwrap();
+        assert_eq!(levels["type"], "levels");
+        assert_eq!(levels["version"], 1);
+        assert_eq!(levels["clothes"]["100"], 11);
+    }
+
+    #[test]
+    fn default_filenames_use_counting_momo_prefix() {
+        assert_eq!(
+            default_filename(ScanMode::Compendium),
+            "counting-momo-compendium.json"
+        );
+        assert_eq!(
+            default_filename(ScanMode::Sketches),
+            "counting-momo-sketches.json"
+        );
+        assert_eq!(
+            default_filename(ScanMode::Rejuvenate),
+            "counting-momo-levels.json"
+        );
     }
 }

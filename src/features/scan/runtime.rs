@@ -2,17 +2,28 @@ use std::sync::Arc;
 
 use crate::core::Error;
 use crate::features::scan::capture;
+use crate::features::scan::catalog;
 use crate::features::scan::control;
 use crate::features::scan::layout;
 use crate::features::scan::menu::{self, Catalog, Group, Icon};
 use crate::features::scan::pages;
 use crate::features::scan::progress::publish_progress;
 use crate::features::scan::state::{ScanControl, Session, WorkerContext};
-use crate::features::scan::types::{CategorySummary, Stage};
+use crate::features::scan::types::{CategorySummary, ScanMode, Stage};
 use crate::features::window;
 
 const FRAME_TIMEOUT: f64 = 8.0;
 const STABLE_SECONDS: f64 = 0.25;
+const CATALOG_VERTICAL_WIDTH: i32 = 1280;
+const CATALOG_VERTICAL_HEIGHT: i32 = 2560;
+
+fn sketches_vertical_height() -> i32 {
+    // Keep the vertically centered next-outfit arrow on-monitor while maximizing list height:
+    // 1440p/4K -> 2560px (full tall window); 1080p -> 2040px.
+    let mon_h = window::primary_monitor_height();
+    let max_h = (mon_h * 2 - 120).clamp(720, CATALOG_VERTICAL_HEIGHT);
+    max_h & !1
+}
 
 pub enum ScanInterrupt {
     Stop(Error),
@@ -84,6 +95,66 @@ pub fn prepare_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     Ok(())
 }
 
+/// Prepare target window for Sketches / Rejuvenate modes (adaptive resize policy).
+pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
+    // Validate catalog before touching or activating the game window.
+    let loaded = must(&ctx.control, catalog::load())?;
+    ctx.session.trace.log(format!(
+        "catalog loaded: game={} updated={} ({})",
+        loaded.meta.game_version,
+        catalog::format_local_timestamp(loaded.meta.generated_at),
+        loaded.meta.generated_at,
+    ));
+    ctx.session.catalog = Some(loaded);
+    ctx.session.resources.frame_timeout = FRAME_TIMEOUT;
+    publish_progress(ctx);
+
+    let explicit = if ctx.request.hwnd.0.is_null() {
+        None
+    } else {
+        Some(ctx.request.hwnd)
+    };
+    let found = must(
+        &ctx.control,
+        window::find(explicit, window::GAME_EXECUTABLE),
+    )?;
+
+    let resize_vertical = matches!(ctx.request.mode, ScanMode::Rejuvenate | ScanMode::Sketches)
+        && !ctx.request.custom_window;
+    ctx.session.progress.stage = Stage::AdjustingWindow;
+    publish_progress(ctx);
+
+    let target = if resize_vertical {
+        let target_h = if ctx.request.mode == ScanMode::Sketches {
+            sketches_vertical_height()
+        } else {
+            CATALOG_VERTICAL_HEIGHT
+        };
+        must(
+            &ctx.control,
+            window::prepare(
+                &ctx.control,
+                &mut ctx.original_window,
+                found,
+                CATALOG_VERTICAL_WIDTH,
+                target_h,
+                FRAME_TIMEOUT,
+            ),
+        )?
+    } else {
+        must(
+            &ctx.control,
+            window::prepare_keep_current(&ctx.control, found, FRAME_TIMEOUT),
+        )?
+    };
+    ctx.session.resources.target = target;
+
+    ctx.session.progress.stage = Stage::WaitingForeground;
+    publish_progress(ctx);
+    must(&ctx.control, window::activate(&ctx.control, &target))?;
+    Ok(())
+}
+
 pub fn start_capture(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     let target = ctx.session.resources.target;
     let layout = layout::get_layout();
@@ -95,6 +166,8 @@ pub fn start_capture(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
             height: target.height,
             comparison_rect: layout.stability_rect,
             stable_seconds: STABLE_SECONDS,
+            channel_tolerance: 0,
+            max_diff_fraction: 0.0,
         },
     );
     must(&ctx.control, started)?;

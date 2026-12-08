@@ -6,25 +6,31 @@ use crate::features::scan::Phase;
 use crate::ui::drawing::rect_f;
 use crate::ui::main_window::Page;
 
-pub const HEADER_BOTTOM: f32 = 64.0;
+pub const HEADER_BOTTOM: f32 = 46.0;
+pub const CARD_TOP: f32 = 50.0;
 pub const FOOTER_HEIGHT: f32 = 32.0;
-pub const WINDOW_ITEM_HEIGHT: f32 = 56.0;
-pub const WINDOW_ITEM_GAP: f32 = 8.0;
+pub const WINDOW_ITEM_HEIGHT: f32 = 50.0;
+pub const WINDOW_ITEM_GAP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Layout {
+    pub content_top: f32,
     pub content_height: f32,
     pub body_bottom: f32,
+    pub scroll_viewport: D2D_RECT_F,
+    pub inner_scroll: bool,
     pub divider_y: f32,
-    pub title: D2D_RECT_F,
-    pub title_separator: D2D_RECT_F,
-    pub product_name: D2D_RECT_F,
+    pub catalog_bar: D2D_RECT_F,
     pub window_picker: D2D_RECT_F,
     pub settings: D2D_RECT_F,
     pub card: D2D_RECT_F,
+    pub mode_track: D2D_RECT_F,
+    pub mode_buttons: [D2D_RECT_F; 3],
     pub heading: D2D_RECT_F,
     pub description: D2D_RECT_F,
+    pub description_note: D2D_RECT_F,
     pub metrics: D2D_RECT_F,
+    pub warning: D2D_RECT_F,
     pub elapsed: D2D_RECT_F,
     pub action_description: D2D_RECT_F,
     pub primary: D2D_RECT_F,
@@ -37,12 +43,19 @@ pub struct Layout {
     pub language: D2D_RECT_F,
     pub stop_key: D2D_RECT_F,
     pub hotkey_status: D2D_RECT_F,
+    pub debug_diagnostics: D2D_RECT_F,
     pub auto_window: D2D_RECT_F,
     pub window_list_top: f32,
     pub refresh_windows: D2D_RECT_F,
     pub summary: D2D_RECT_F,
     pub footer: D2D_RECT_F,
     pub notice: D2D_RECT_F,
+}
+
+impl Layout {
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_height - self.scroll_viewport.bottom).max(0.0)
+    }
 }
 
 fn measure(
@@ -61,7 +74,7 @@ fn measure(
     } else {
         0.0
     };
-    let footer_top = (HEADER_BOTTOM + 16.0).max(viewport - 24.0 - FOOTER_HEIGHT - extra_footer);
+    let footer_top = (HEADER_BOTTOM + 16.0).max(viewport - 18.0 - FOOTER_HEIGHT - extra_footer);
     let hint_top = footer_top
         + if hotkey_warning && footer_actions {
             FOOTER_HEIGHT
@@ -74,106 +87,183 @@ fn measure(
         width - 24.0,
         hint_top + if hotkey_warning { 44.0 } else { FOOTER_HEIGHT },
     );
-    result.body_bottom = footer_top - 16.0;
+    result.body_bottom = footer_top - 14.0;
 
     let chinese = i18n::current(state) == Language::ZhCn;
     let settings_width = if chinese { 72.0 } else { 96.0 };
-    result.settings = rect_f(width - 24.0 - settings_width, 16.0, width - 24.0, 48.0);
+    result.settings = rect_f(width - 24.0 - settings_width, 8.0, width - 24.0, 40.0);
     let window_picker_width = if chinese { 96.0 } else { 92.0 };
     result.window_picker = rect_f(
         result.settings.left - 8.0 - window_picker_width,
-        16.0,
+        8.0,
         result.settings.left - 8.0,
-        48.0,
+        40.0,
     );
     let header_right = if view.page == Page::Main {
         result.window_picker.left - 12.0
     } else {
-        result.settings.left - 16.0
+        result.settings.left - 12.0
     };
-    result.title = rect_f(24.0, 16.0, if chinese { 136.0 } else { header_right }, 48.0);
-    let title_text_right = result.title.left + 100.0;
-    let separator_top = (result.title.top + result.title.bottom) * 0.5 - 1.0;
-    result.title_separator = rect_f(
-        title_text_right + 8.0,
-        separator_top,
-        title_text_right + 10.0,
-        separator_top + 2.0,
-    );
-    result.product_name = rect_f(result.title_separator.right + 8.0, 18.0, header_right, 50.0);
+    result.catalog_bar = rect_f(24.0, 12.0, header_right, 36.0);
 
-    let left = 48.0;
-    let right = width - 48.0;
-    let mut cursor = 96.0;
-    let next_row = |cursor: &mut f32, height: f32, gap: f32| -> D2D_RECT_F {
-        let r = rect_f(left, *cursor, right, *cursor + height);
-        *cursor += height + gap;
-        r
-    };
+    let left = 44.0;
+    let right = width - 44.0;
+    let mut cursor = CARD_TOP + 20.0;
+    let next_row =
+        |cursor: &mut f32, r_left: f32, r_right: f32, height: f32, gap: f32| -> D2D_RECT_F {
+            let r = rect_f(r_left, *cursor, r_right, *cursor + height);
+            *cursor += height + gap;
+            r
+        };
 
-    result.heading = next_row(&mut cursor, 28.0, 0.0);
+    let show_modes =
+        view.page == Page::Main && !matches!(view.phase, Phase::Running | Phase::Stopping);
+    if show_modes {
+        cursor = CARD_TOP + 18.0;
+        let track_h = 38.0;
+        result.mode_track = rect_f(left, cursor, right, cursor + track_h);
+        // Distribute exact integer widths inside the recessed track so no segment sits on fractional DIPs.
+        let inner_l = left + 3.0;
+        let inner_r = right - 3.0;
+        let gap = 4.0;
+        let avail = (inner_r - inner_l - gap * 2.0).max(3.0).round();
+        let w0 = (avail / 3.0).floor();
+        let w1 = ((avail - w0) / 2.0).floor();
+        let w2 = avail - w0 - w1;
+        let widths = [w0, w1, w2];
+        let mut x = inner_l;
+        for (slot, w) in result.mode_buttons.iter_mut().zip(widths) {
+            *slot = rect_f(x, cursor + 3.0, x + w, cursor + track_h - 3.0);
+            x += w + gap;
+        }
+        cursor += track_h + 16.0;
+    }
+
     let alternate = view.page != Page::Main;
-    let mut card_bottom = 296.0f32.max(result.body_bottom);
+    let mut card_bottom = 304.0f32.max(result.body_bottom);
+    result.content_top = HEADER_BOTTOM;
+    result.scroll_viewport = rect_f(0.0, HEADER_BOTTOM, width, result.body_bottom);
 
     if view.page == Page::Settings {
-        cursor += 20.0;
-        result.theme = next_row(&mut cursor, 44.0, 10.0);
-        result.language = next_row(&mut cursor, 44.0, 10.0);
+        result.heading = next_row(&mut cursor, left, right, 26.0, 14.0);
+        result.theme = next_row(&mut cursor, left, right, 46.0, 8.0);
+        result.language = next_row(&mut cursor, left, right, 46.0, 8.0);
         result.stop_key = next_row(
             &mut cursor,
-            44.0,
-            if view.hotkey_available { 0.0 } else { 4.0 },
+            left,
+            right,
+            46.0,
+            if view.hotkey_available { 8.0 } else { 4.0 },
         );
         if !view.hotkey_available {
-            result.hotkey_status = next_row(&mut cursor, 44.0, 0.0);
+            result.hotkey_status = next_row(&mut cursor, left, right, 36.0, 8.0);
         }
-        card_bottom = cursor + 24.0;
+        result.debug_diagnostics = next_row(&mut cursor, left, right, 54.0, 0.0);
+        card_bottom = cursor + 20.0;
+        result.content_height = card_bottom;
     } else if view.page == Page::Windows {
-        cursor += 16.0;
-        result.auto_window = next_row(&mut cursor, WINDOW_ITEM_HEIGHT, 10.0);
+        result.inner_scroll = true;
+        cursor = CARD_TOP + 16.0;
+        result.heading = next_row(&mut cursor, left, right, 26.0, 10.0);
+        let scroll_top = cursor;
+        let item_count_h = if view.window_count > 0 {
+            let count = view.window_count as f32;
+            WINDOW_ITEM_HEIGHT
+                + WINDOW_ITEM_GAP
+                + count * WINDOW_ITEM_HEIGHT
+                + (count - 1.0).max(0.0) * WINDOW_ITEM_GAP
+        } else {
+            WINDOW_ITEM_HEIGHT + WINDOW_ITEM_GAP + 36.0
+        };
+        let natural_bottom = scroll_top + item_count_h + 18.0;
+        card_bottom = natural_bottom.min(result.body_bottom).max(CARD_TOP + 160.0);
+        let scroll_bottom = (card_bottom - 14.0).max(scroll_top + 40.0);
+        let overflows = scroll_top + item_count_h + 4.0 > scroll_bottom;
+        let item_right = if overflows { right - 10.0 } else { right };
+
+        result.auto_window = next_row(
+            &mut cursor,
+            left,
+            item_right,
+            WINDOW_ITEM_HEIGHT,
+            WINDOW_ITEM_GAP,
+        );
         result.window_list_top = cursor;
         if view.window_count > 0 {
             let count = view.window_count as f32;
             cursor += count * WINDOW_ITEM_HEIGHT + (count - 1.0).max(0.0) * WINDOW_ITEM_GAP;
         } else {
-            result.description = next_row(&mut cursor, 36.0, 0.0);
+            result.description = next_row(&mut cursor, left, item_right, 36.0, 0.0);
         }
-        card_bottom = cursor + 24.0;
+        result.content_top = scroll_top;
+        result.content_height = cursor + 4.0;
+        result.scroll_viewport =
+            rect_f(24.0 + 12.0, scroll_top, width - 24.0 - 12.0, scroll_bottom);
     } else if view.page == Page::Details {
-        cursor += 20.0;
-        let warning = !view.warning.is_empty();
-        let list_height = view.summary_count as f32 * 56.0;
-        result.summary = next_row(&mut cursor, list_height, if warning { 16.0 } else { 0.0 });
-        if warning {
-            result.description = next_row(&mut cursor, 44.0, 0.0);
+        result.inner_scroll = true;
+        cursor = CARD_TOP + 16.0;
+        result.heading = next_row(&mut cursor, left, right, 26.0, 10.0);
+        let scroll_top = cursor;
+        let has_warning = !view.warning.is_empty();
+        let warn_h = if has_warning { 72.0 + 12.0 } else { 0.0 };
+        let list_height = view.summary_count as f32 * 52.0;
+        let natural_bottom = scroll_top + warn_h + list_height + 18.0;
+        card_bottom = natural_bottom.min(result.body_bottom).max(CARD_TOP + 160.0);
+        let scroll_bottom = (card_bottom - 14.0).max(scroll_top + 40.0);
+        let overflows = scroll_top + warn_h + list_height + 4.0 > scroll_bottom;
+        let item_right = if overflows { right - 10.0 } else { right };
+
+        if has_warning {
+            result.warning = next_row(&mut cursor, left, item_right, 72.0, 12.0);
         }
-        card_bottom = cursor + 24.0;
+        result.summary = next_row(&mut cursor, left, item_right, list_height, 0.0);
+        result.content_top = scroll_top;
+        result.content_height = cursor + 4.0;
+        result.scroll_viewport =
+            rect_f(24.0 + 12.0, scroll_top, width - 24.0 - 12.0, scroll_bottom);
     } else if view.phase == Phase::Completed && view.has_success {
-        result.heading.right = right - 156.0;
+        result.heading = next_row(&mut cursor, left, right - 156.0, 28.0, 0.0);
         result.elapsed = rect_f(
             right - 140.0,
             result.heading.top,
             right,
             result.heading.bottom,
         );
-        cursor += 28.0;
-        result.metrics = next_row(&mut cursor, 68.0, 0.0);
-        result.divider_y = card_bottom - 88.0;
+        cursor += 12.0;
+        let has_warning = !view.warning.is_empty();
+        result.metrics = next_row(
+            &mut cursor,
+            left,
+            right,
+            if has_warning { 62.0 } else { 68.0 },
+            0.0,
+        );
+        if has_warning {
+            cursor += 10.0;
+            result.warning = next_row(&mut cursor, left, right, 52.0, 0.0);
+            card_bottom = card_bottom.max(cursor + 88.0);
+        }
+        result.divider_y = card_bottom - 80.0;
+        result.content_height = card_bottom;
     } else if matches!(view.phase, Phase::Running | Phase::Stopping) {
-        cursor += 8.0;
-        result.description = next_row(&mut cursor, 26.0, 8.0);
-        result.metrics = next_row(&mut cursor, 56.0, 0.0);
+        result.heading = next_row(&mut cursor, left, right, 28.0, 8.0);
+        result.description = next_row(&mut cursor, left, right, 26.0, 8.0);
+        result.metrics = next_row(&mut cursor, left, right, 56.0, 0.0);
+        result.content_height = card_bottom;
     } else if view.phase == Phase::Ready {
-        cursor += 8.0;
-        result.description = next_row(&mut cursor, 48.0, 0.0);
+        result.heading = next_row(&mut cursor, left, right, 28.0, 14.0);
+        result.description = next_row(&mut cursor, left, right, 26.0, 4.0);
+        result.description_note = next_row(&mut cursor, left, right, 36.0, 0.0);
+        result.content_height = card_bottom;
     } else {
-        cursor += 16.0;
-        result.description = next_row(&mut cursor, 56.0, 0.0);
+        result.heading = next_row(&mut cursor, left, right, 28.0, 16.0);
+        result.description = next_row(&mut cursor, left, right, 56.0, 0.0);
+        result.content_height = card_bottom;
     }
 
-    result.card = rect_f(24.0, 72.0, width - 24.0, card_bottom);
+    result.card = rect_f(24.0, CARD_TOP, width - 24.0, card_bottom);
     if !alternate {
-        result.primary = rect_f(right - 144.0, card_bottom - 68.0, right, card_bottom - 24.0);
+        result.primary = rect_f(right - 144.0, card_bottom - 66.0, right, card_bottom - 22.0);
         result.action_description = rect_f(
             left,
             result.primary.top,
@@ -185,7 +275,7 @@ fn measure(
     let notice_bottom = if alternate {
         result.body_bottom - 12.0
     } else {
-        card_bottom - 24.0
+        card_bottom - 22.0
     };
     let notice_right = if alternate {
         width - 72.0
@@ -197,16 +287,26 @@ fn measure(
     let footer_button = |x: f32, button_width: f32| {
         rect_f(x, footer_top, x + button_width, footer_top + FOOTER_HEIGHT)
     };
-    result.diagnostic = footer_button(20.0, 116.0);
-    result.details = footer_button(20.0, 76.0);
-    result.save = footer_button(104.0, 94.0);
-    result.secondary = footer_button(width - 120.0, 100.0);
+    let details_w: f32 = if chinese { 94.0 } else { 88.0 };
+    let save_w: f32 = if chinese { 104.0 } else { 106.0 };
+    let diag_w: f32 = if chinese { 96.0 } else { 114.0 };
+    let secondary_w: f32 = if chinese { 100.0 } else { 112.0 };
+
+    result.details = footer_button(20.0, details_w);
+    result.save = footer_button(result.details.right + 6.0, save_w);
+    result.diagnostic = if view.page == Page::Main && view.phase == Phase::Completed {
+        let avail = (width - 20.0 - secondary_w - 6.0 - (result.save.right + 6.0)).max(84.0);
+        footer_button(result.save.right + 6.0, diag_w.min(avail))
+    } else {
+        footer_button(20.0, diag_w)
+    };
+    result.secondary = footer_button(width - 20.0 - secondary_w, secondary_w);
 
     if view.page == Page::Settings {
-        let repository_width = if chinese { 132.0 } else { 172.0 };
+        let repository_width = if chinese { 128.0 } else { 164.0 };
         result.repository = footer_button(width - 20.0 - repository_width, repository_width);
     } else if view.page == Page::Windows {
-        let refresh_width = if chinese { 104.0 } else { 96.0 };
+        let refresh_width = if chinese { 100.0 } else { 94.0 };
         result.refresh_windows = footer_button(width - 20.0 - refresh_width, refresh_width);
         result.footer = rect_f(
             24.0,
@@ -216,12 +316,12 @@ fn measure(
         );
     }
     if view.page == Page::Details {
-        result.save = footer_button(width - 106.0, 86.0);
+        result.save = footer_button(width - 20.0 - save_w, save_w);
     } else if view.page == Page::Main && view.phase != Phase::Completed && view.has_success {
-        result.secondary = footer_button(width - 204.0, 184.0);
+        let prev_w = if chinese { 160.0 } else { 184.0 };
+        result.secondary = footer_button(width - 20.0 - prev_w, prev_w);
     }
 
-    result.content_height = card_bottom;
     result
 }
 
@@ -235,6 +335,6 @@ pub fn update(state: &AppState) {
 
     let mut mw = state.main_window.borrow_mut();
     mw.layout = next_layout;
-    let max_scroll = (mw.layout.content_height - mw.layout.body_bottom).max(0.0);
+    let max_scroll = mw.layout.max_scroll();
     mw.scroll_y = mw.scroll_y.clamp(0.0, max_scroll);
 }

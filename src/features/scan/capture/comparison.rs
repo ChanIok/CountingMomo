@@ -1,8 +1,9 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{GetLastError, HANDLE, RECT, WAIT_FAILED};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_ENABLE_STRICTNESS, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
@@ -16,7 +17,6 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{BOOL, Error as WinError, s};
 
 use crate::core::{Error, error, with_detail};
@@ -31,7 +31,8 @@ cbuffer Comparison : register(b0) {
     uint2 source_origin;
     uint2 comparison_origin;
     uint2 extent;
-    uint2 padding;
+    uint tolerance;
+    uint padding;
 };
 
 groupshared uint differences[256];
@@ -41,19 +42,25 @@ void main(uint3 position : SV_DispatchThreadID, uint index : SV_GroupIndex) {
     uint different = 0;
     if (all(position.xy < extent)) {
         uint2 pixel = comparison_origin + position.xy;
-        different = any(current.Load(int3(source_origin + pixel, 0)).rgb !=
-                        previous.Load(int3(pixel, 0)).rgb) ? 1 : 0;
+        float3 curr_rgb = current.Load(int3(source_origin + pixel, 0)).rgb;
+        float3 prev_rgb = previous.Load(int3(pixel, 0)).rgb;
+        if (tolerance == 0) {
+            different = any(curr_rgb != prev_rgb) ? 1 : 0;
+        } else {
+            float3 diff = abs(curr_rgb - prev_rgb) * 255.0;
+            different = (max(diff.r, max(diff.g, diff.b)) > (float)tolerance) ? 1 : 0;
+        }
     }
     differences[index] = different;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 128; stride > 0; stride >>= 1) {
         if (index < stride) {
-            differences[index] |= differences[index + stride];
+            differences[index] += differences[index + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (index == 0 && differences[0] != 0) {
-        InterlockedOr(changed[0], 1);
+        InterlockedAdd(changed[0], differences[0]);
     }
 }
 "#;
@@ -63,7 +70,8 @@ struct Constants {
     source_origin: [u32; 2],
     comparison_origin: [u32; 2],
     extent: [u32; 2],
-    padding: [u32; 2],
+    tolerance: u32,
+    padding: u32,
 }
 
 const _: () = assert!(size_of::<Constants>() == 32);
@@ -81,6 +89,8 @@ pub struct ComparisonState {
     pub reference_valid: bool,
     pub awaiting_change: bool,
     pub stable_since_source: i64,
+    pub stable_since_wall: Option<Instant>,
+    pub last_accepted_source: i64,
 }
 
 fn gpu_error(err: WinError) -> Error {
@@ -223,16 +233,13 @@ pub fn initialize(capture: &mut CaptureState) -> Result<(), Error> {
         reference_valid: false,
         awaiting_change: false,
         stable_since_source: 0,
+        stable_since_wall: None,
+        last_accepted_source: 0,
     };
     Ok(())
 }
 
-pub fn finish<F>(
-    capture: &CaptureState,
-    frame_ready: HANDLE,
-    deadline: Instant,
-    check: &F,
-) -> Result<bool, Error>
+pub fn finish<F>(capture: &CaptureState, deadline: Instant, check: &F) -> Result<bool, Error>
 where
     F: Fn() -> Result<(), Error>,
 {
@@ -287,20 +294,12 @@ where
             return Ok(!timed_out);
         }
 
-        let waited = unsafe { WaitForSingleObject(frame_ready, 1) };
-        if waited == WAIT_FAILED && interrupted.is_none() {
-            let code = unsafe { GetLastError().0 };
-            interrupted = Some(with_detail(
-                error("error.capture.gpu_failed"),
-                format!("Win32={code}"),
-            ));
-        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
 pub fn update<F>(
     capture: &mut CaptureState,
-    frame_ready: HANDLE,
     source: &ID3D11Texture2D,
     client: RECT,
     deadline: Instant,
@@ -346,7 +345,8 @@ where
                 source_origin: [client.left as u32, client.top as u32],
                 comparison_origin: [area[0] as u32, area[1] as u32],
                 extent: [(area[2] - area[0]) as u32, (area[3] - area[1]) as u32],
-                padding: [0, 0],
+                tolerance: capture.settings.channel_tolerance as u32,
+                padding: 0,
             };
             let constants_buf = gpu.constants.as_ref().unwrap();
             let changed_view = gpu.changed_view.as_ref().unwrap();
@@ -392,7 +392,7 @@ where
             }
         }
 
-        if !finish(capture, frame_ready, deadline, check)? {
+        if !finish(capture, deadline, check)? {
             return Ok(None);
         }
 
@@ -403,7 +403,18 @@ where
             .map_err(gpu_error)?;
         let value = unsafe { *(mapped.pData as *const u32) };
         unsafe { context.Unmap(readback, 0) };
-        different = value != 0;
+        if capture.settings.channel_tolerance == 0 {
+            different = value != 0;
+        } else {
+            let area = capture.settings.comparison_rect;
+            let total = ((area[2] - area[0]) as u64) * ((area[3] - area[1]) as u64);
+            let frac = if total > 0 {
+                value as f64 / total as f64
+            } else {
+                0.0
+            };
+            different = frac > capture.settings.max_diff_fraction;
+        }
     }
 
     if different {
@@ -422,7 +433,7 @@ where
                 context.CopySubresourceRegion(reference, 0, 0, 0, 0, source, 0, Some(&src_box));
             }
         }
-        if !finish(capture, frame_ready, deadline, check)? {
+        if !finish(capture, deadline, check)? {
             return Ok(None);
         }
         capture.comparison.reference_valid = true;

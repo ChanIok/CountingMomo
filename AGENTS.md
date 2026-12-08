@@ -14,17 +14,24 @@ This file provides guidance to AI when working with code in this repository.
 
 ## Project Overview
 
-CountingMomo (盘点吧大喵) is a Windows-only collection status scanner for the game "Infinity Nikki" (无限暖暖). It automates compendium scanning (美鸭梨 → 博物图鉴 → 检索) across 28 categories by switching categories, scrolling pages, and detecting card ownership states to export structured boolean (0/1) arrays paired with game item database IDs.
+CountingMomo (盘点吧大喵) is a Windows-only collection status scanner for the game "Infinity Nikki" (无限暖暖). It automates three scan modes via screen capture and computer vision without reading game memory:
+- **Compendium** (美鸭梨 → 博物图鉴 → 检索): scans 28 categories and exports ordered `[0, 1]` ownership arrays.
+- **Sketches** (美鸭梨 → 设计图): scans Ability/Stylish outfit sketches and single-item sketches (Rare Pieces, Whim Fragrance, Momo's Cloaks), exporting owned sketch IDs (`type: "sketches"`). Miracle and Legendary Outfits are skipped.
+- **Glow Up** (美鸭梨 → 服装焕新): scans 23 clothing categories and reads per-item Glow Up levels (`0..=11`), exporting an item-to-level map (`type: "levels"`).
 
-Technology Stack: Pure Rust (edition 2024) native Win32 desktop application with `windows-rs` (Direct2D, DirectWrite, DirectComposition, Windows.Graphics.Capture, Direct3D 11, WIC), `serde`/`serde_json`, and a self-contained pure-Rust computer vision module (`src/vision/`).
+Technology Stack: Pure Rust (edition 2024) native Win32 desktop application with `windows-rs` (Direct2D, DirectWrite, DirectComposition, Windows.Graphics.Capture, Direct3D 11, WIC), `serde`/`serde_json`, `miniz_oxide`, and a self-contained pure-Rust computer vision module (`src/vision/`).
 
 ## Domain Invariants
 
 - **Compendium Slots**: Slot positions are fixed per version. Unowned items appear as question mark cards (recorded as `0`) and preserve their slot positions.
-- **Output Format**: JSON mapping English category keys to `[0, 1]` arrays ordered row-by-row, left-to-right from the first item.
-- **Sequence Integrity**: Scanning must maintain complete sequence without skipping unrecognized items. Question marks count as 0; overlapping rows between page scrolls are deduplicated.
-- **Atomic Publishing**: The GUI only publishes completely successful scans across all categories. Aborted or partial scans are discarded, never saved or mixed into formal results.
-- **Minimal Diagnostics**: Diagnostics (`data/diagnostics/<timestamp>/report.json` and `failure.png`) are written only when a scan task fails or terminates with cleanup warnings. Clean success and normal user stop create no diagnostic files.
+- **Catalog Matching**: Sketches and Glow Up load icon/template metadata from `data/catalog.bin` (override) or `resources/scan/catalog.bin` (downloaded from `https://nuan5.pro/assets/data/counting-momo-catalog.bin` during CI packaging; gitignored), and resolve cards 1-to-1 per category using global maximum-weight bipartite matching (Hungarian algorithm) with multi-frame verification on anomalies.
+- **Output Formats**:
+  - Compendium: `{"type":"compendium","version":1,"categories":{"<key>":[0,1,...]}}` ordered row-by-row, left-to-right.
+  - Sketches: `{"type":"sketches","version":1,"sketches":[...]}`.
+  - Glow Up: `{"type":"levels","version":1,"clothes":{"<id>":<level>}}`.
+- **Sequence Integrity**: Scanning must maintain complete sequence without skipping unrecognized items. Overlapping rows between page scrolls are deduplicated and cross-checked.
+- **Atomic Publishing**: The GUI publishes results per scan mode only after a full scan completes, preserving each mode's last state/result independently across tab switches. Aborted or partial scans are discarded.
+- **Diagnostics & Privacy**: Diagnostics (`data/diagnostics/<timestamp>/report.json`, `trace.log`, and redacted PNGs) are written when a scan fails, completes with warnings/anomalies, or when debug trace is enabled in Settings. All saved diagnostic screenshots mask the bottom-left UID region.
 
 ## Build & Development
 
@@ -71,12 +78,15 @@ The application runs as a single native Win32 process with clear thread responsi
   - `vision::ops`: separable `f32` Gaussian blur (`BORDER_REFLECT_101`), integral-image `TM_CCOEFF_NORMED` template matching
 - `features::*` — business logic and hardware integration:
   - `features::scan`: synchronous worker script in `job`/`runtime`, shared `Arc<ScanControl>` channel (`AtomicBool` + `Mutex` + `PostMessageW`), layout geometry (`layout`), hotkey/cancellation (`control`), diagnostics (`diagnostics`), progress (`progress`), and UI orchestration (`usecase`)
-    - `features::scan::menu`: category menu domain (`mod`, `vision`, `constants`)
-    - `features::scan::pages`: page scan domain (`mod`, `vision`)
+    - `features::scan::menu`: compendium category menu domain (`mod`, `vision`, `constants`)
+    - `features::scan::pages`: compendium page scan domain (`mod`, `vision`)
+    - `features::scan::catalog`: binary `catalog.bin` loader, resolution-independent reference-space transforms, icon/portrait/level classifiers, scrollbar detection, and Hungarian 1-to-1 matcher with exact assignment margins
+    - `features::scan::sketches`: Sketches mode scanner (outfit grids, crafting detail view, and single-item sketch grids)
+    - `features::scan::rejuvenate`: Glow Up mode scanner (23-category navigation, card/level reading, and multi-frame fusion)
     - `features::scan::capture`: WGC capture session, D3D11 device/staging textures, and HLSL `cs_5_0` GPU stability compute shader (`mod`, `comparison`)
-  - `features::window`: game window detection, temporary 960x3840 borderless resize, and window restore
-  - `features::result`: completed scan result storage, JSON serialization, and clipboard/file export
-  - `features::settings`: persistent user settings in `data/settings.json`
+  - `features::window`: game window detection, user-selectable custom target window support, temporary vertical borderless resize, and window restore
+  - `features::result`: per-mode scan result storage, JSON serialization, and clipboard/file export
+  - `features::settings`: persistent user settings in `data/settings.json` (theme, language, stop key, debug trace, active scan mode)
 - `ui::*` — native Win32 / Direct2D / DirectComposition presentation:
   - `main_window`: layout, Direct2D painter, Win32 window procedure, keyboard navigation, stop-key recording
   - `status_window`: non-activating bottom-right overlay on the game monitor with pulsing status indicator
@@ -84,7 +94,7 @@ The application runs as a single native Win32 process with clear thread responsi
 - `utils::*` — shared utilities: `file`, `image` (WIC PNG), `string` (UTF-16 helpers), `clipboard`, `timer` (high-resolution waitable timer)
 
 ### Key Patterns & Invariants
-- **GPU Stability Verification**: Scanning automates the game at 960x3840 borderless vertical. After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over `stability_rect`. A frame is declared stable after remaining unchanged for `0.25s` measured by QPC source time, and only the stable frame is staged and read back to CPU.
+- **GPU Stability Verification**: After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over the configured comparison rectangle (with optional channel-tolerance thresholds for dynamic backgrounds). A frame is declared stable after remaining unchanged for `0.25s`, and only the stable frame is staged and read back to CPU. Compendium runs at 960x3840 borderless vertical; Sketches and Glow Up use adaptive vertical sizing on the local game window and keep the existing window geometry when targeting a custom window.
 - **Win32 Reentrancy Safety**: UI state subsystems use separate `RefCell`s inside `AppState`. Window procedures and helpers drop borrows before invoking reentrant Win32 calls (`CreateWindowExW`, `DestroyWindow`, `ShowWindow`, `SetWindowPos`, `SetCapture`/`ReleaseCapture`, `MessageBoxW`, `GetSaveFileNameW`).
 - **Portable Data Storage**: User data resides strictly in `data/` adjacent to the executable (`data/settings.json`, `data/diagnostics/`). AppData is not used.
 

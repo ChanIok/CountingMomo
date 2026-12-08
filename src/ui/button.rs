@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::Vector2;
 
 use crate::core::{AppState, Error, error};
+use crate::features::scan::ScanMode;
 use crate::ui::composition::{self, Layer, Node};
 use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, ICON_FONT, point_f, rect_f};
 use crate::ui::theme::{self, Palette};
@@ -36,18 +37,31 @@ pub enum Action {
     Copy,
     View,
     StopKey,
+    DebugDiagnostics,
     WindowPicker,
     RefreshWindows,
     SelectAutoWindow,
     SelectWindow(usize),
+    SelectMode(ScanMode),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Style {
     Primary,
     Secondary,
+    Segment,
     #[default]
     Quiet,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Accessory {
+    #[default]
+    None,
+    /// Right-aligned value text (for Settings rows).
+    Value,
+    /// Right-aligned Windows 11 pill toggle switch.
+    Switch(bool),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +69,8 @@ pub struct Spec {
     pub action: Action,
     pub label: String,
     pub subtitle: String,
+    pub value: String,
+    pub accessory: Accessory,
     pub bounds: D2D_RECT_F,
     pub clip: D2D_RECT_F,
     pub style: Style,
@@ -192,15 +208,37 @@ pub fn animate(app: &AppState, state: &mut State) -> Result<(), Error> {
 
 fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) -> Result<(), Error> {
     let spec = &btn.spec;
-    let width = spec.bounds.right - spec.bounds.left;
-    let height = spec.bounds.bottom - spec.bounds.top;
-    let pixel_width = (width * dpi as f32 / 96.0).ceil().max(1.0) as u32;
-    let pixel_height = (height * dpi as f32 / 96.0).ceil().max(1.0) as u32;
+    let scale = dpi as f32 / 96.0;
+    let px = 96.0 / dpi as f32;
+    let left_px = (spec.bounds.left * scale).round();
+    let top_px = (spec.bounds.top * scale).round();
+    let right_px = (spec.bounds.right * scale).round();
+    let bottom_px = (spec.bounds.bottom * scale).round();
+    let pixel_width = (right_px - left_px).max(1.0) as u32;
+    let pixel_height = (bottom_px - top_px).max(1.0) as u32;
+    let width = pixel_width as f32 * px;
+    let height = pixel_height as f32 * px;
 
     let primary = spec.style == Style::Primary;
     let secondary = spec.style == Style::Secondary;
+    let segment = spec.style == Style::Segment;
+    let is_option = secondary && !spec.subtitle.is_empty() && spec.accessory == Accessory::None;
     let mut normal = if primary {
         colors.accent
+    } else if segment {
+        if spec.selected {
+            if colors.dark {
+                colors.secondary
+            } else {
+                colors.card
+            }
+        } else {
+            let mut c = colors.soft;
+            c.a = 0.0;
+            c
+        }
+    } else if is_option && spec.selected && spec.enabled {
+        colors.selected_fill
     } else if secondary {
         colors.secondary
     } else {
@@ -208,6 +246,12 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
     };
     let mut foreground = if primary {
         colors.accent_text
+    } else if segment {
+        if spec.selected || colors.high_contrast {
+            colors.text
+        } else {
+            colors.muted
+        }
     } else if secondary {
         colors.secondary_text
     } else {
@@ -225,29 +269,50 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         normal.a = 0.0;
     }
 
-    let fills = [
-        normal,
-        if primary {
-            colors.accent_hover
-        } else if secondary {
-            colors.secondary_hover
+    let hover_fill = if primary {
+        colors.accent_hover
+    } else if segment {
+        if spec.selected {
+            normal
         } else {
             colors.soft_hover
-        },
-        if primary {
-            colors.accent_pressed
-        } else if secondary {
+        }
+    } else if is_option && spec.selected && spec.enabled {
+        colors.selected_fill
+    } else if secondary {
+        colors.secondary_hover
+    } else {
+        colors.soft_hover
+    };
+    let pressed_fill = if primary {
+        colors.accent_pressed
+    } else if segment {
+        if spec.selected {
             colors.secondary_pressed
         } else {
             colors.soft_pressed
-        },
-    ];
-    let background_bounds = if secondary {
-        rect_f(0.5, 0.5, width - 0.5, height - 0.5)
+        }
+    } else if secondary {
+        colors.secondary_pressed
     } else {
-        rect_f(1.0, 1.0, width - 1.0, height - 1.0)
+        colors.soft_pressed
     };
-    let radius = if primary { 7.0 } else { 4.0 };
+
+    let fills = [normal, hover_fill, pressed_fill];
+    // Snap 1-physical-pixel border inset to exact half-pixel so edges stay razor-sharp at every DPI.
+    let half_px = 0.5 * px;
+    let background_bounds = if secondary || segment {
+        rect_f(half_px, half_px, width - half_px, height - half_px)
+    } else {
+        rect_f(px, px, width - px, height - px)
+    };
+    let radius = if primary {
+        7.0
+    } else if secondary {
+        6.0
+    } else {
+        5.0
+    };
 
     composition::draw(
         app,
@@ -288,45 +353,203 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         dpi,
         |target, _| {
             if spec.focused {
+                let inset = 2.0 * px;
                 drawing::outline(
                     target,
-                    rect_f(2.0, 2.0, width - 2.0, height - 2.0),
+                    rect_f(inset, inset, width - inset, height - inset),
                     colors.text,
-                    radius,
-                    2.0,
+                    (radius - 1.0).max(2.0),
+                    2.0 * px,
                 );
             }
             if secondary {
-                let (border, border_width) = if spec.selected && spec.enabled {
-                    (colors.accent, 1.5)
+                let border = if spec.selected && spec.enabled {
+                    colors.selected_border
                 } else if spec.enabled || colors.high_contrast {
-                    (colors.secondary_border, 1.0)
+                    colors.secondary_border
                 } else {
-                    (colors.line, 1.0)
+                    colors.line
                 };
-                drawing::outline(target, background_bounds, border, radius, border_width);
+                drawing::outline(target, background_bounds, border, radius, px);
+            } else if segment && spec.selected {
+                let border = if colors.high_contrast {
+                    colors.accent
+                } else if colors.dark {
+                    colors.line
+                } else {
+                    colors.secondary_border
+                };
+                drawing::outline(target, background_bounds, border, radius, px);
+                if !colors.high_contrast {
+                    let bar_w = 24.0f32.min((width - 24.0).max(12.0));
+                    let bar_h = (2.0 * scale).round() * px;
+                    let bar_l = ((width - bar_w) * 0.5 * scale).round() * px;
+                    let bar_b = height - 2.0 * px;
+                    drawing::fill(
+                        target,
+                        rect_f(bar_l, bar_b - bar_h, bar_l + bar_w, bar_b),
+                        colors.accent,
+                        bar_h * 0.5,
+                    );
+                }
             }
-            if !spec.subtitle.is_empty() {
-                let text_right = if spec.selected {
-                    width - 36.0
+
+            if let Accessory::Switch(on) = spec.accessory {
+                let text_right = width - 72.0;
+                if spec.subtitle.is_empty() {
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(16.0, 0.0, text_right, height),
+                        14.0,
+                        foreground,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
                 } else {
-                    width - 14.0
-                };
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(16.0, 6.0, text_right, 28.0),
+                        14.0,
+                        foreground,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.subtitle,
+                        rect_f(16.0, 27.0, text_right, height - 6.0),
+                        12.0,
+                        colors.muted,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                }
+
+                // Windows 11 Fluent 40x20 pill toggle switch.
+                let track_w = 40.0;
+                let track_h = 20.0;
+                let track_r = width - 16.0;
+                let track_l = track_r - track_w;
+                let track_t = ((height - track_h) * 0.5 * scale).round() * px;
+                let track_rect = rect_f(track_l, track_t, track_r, track_t + track_h);
+                let knob_d = 12.0;
+                let knob_t = track_t + 4.0;
+                if on {
+                    drawing::fill(target, track_rect, colors.accent, track_h * 0.5);
+                    let knob_l = track_r - 4.0 - knob_d;
+                    drawing::fill(
+                        target,
+                        rect_f(knob_l, knob_t, knob_l + knob_d, knob_t + knob_d),
+                        colors.accent_text,
+                        knob_d * 0.5,
+                    );
+                } else {
+                    let outline_rect = rect_f(
+                        track_l + half_px,
+                        track_t + half_px,
+                        track_r - half_px,
+                        track_t + track_h - half_px,
+                    );
+                    drawing::outline(target, outline_rect, colors.muted, track_h * 0.5, px);
+                    let knob_l = track_l + 4.0;
+                    drawing::fill(
+                        target,
+                        rect_f(knob_l, knob_t, knob_l + knob_d, knob_t + knob_d),
+                        colors.muted,
+                        knob_d * 0.5,
+                    );
+                }
+            } else if spec.accessory == Accessory::Value {
+                let split = (width * 0.48).round();
                 drawing::text_single_line(
                     app,
                     target,
                     &spec.label,
-                    rect_f(14.0, 6.0, text_right, 30.0),
+                    rect_f(16.0, 0.0, split, height),
                     14.0,
                     foreground,
                     Alignment::Leading,
                     DEFAULT_FONT,
                 );
+                let val_color = if spec.selected && !colors.high_contrast {
+                    colors.accent
+                } else {
+                    colors.muted
+                };
+                if spec.selected {
+                    drawing::text_single_line_semibold(
+                        app,
+                        target,
+                        &spec.value,
+                        rect_f(split, 0.0, width - 16.0, height),
+                        13.5,
+                        val_color,
+                        Alignment::Trailing,
+                        DEFAULT_FONT,
+                    );
+                } else {
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.value,
+                        rect_f(split, 0.0, width - 16.0, height),
+                        13.5,
+                        val_color,
+                        Alignment::Trailing,
+                        DEFAULT_FONT,
+                    );
+                }
+            } else if !spec.subtitle.is_empty() {
+                if spec.selected && spec.enabled {
+                    let pill_w = (3.0 * scale).round() * px;
+                    let pill_l = (4.0 * scale).round() * px;
+                    let pill_t = (10.0 * scale).round() * px;
+                    let pill_b = ((height - 10.0) * scale).round() * px;
+                    drawing::fill(
+                        target,
+                        rect_f(pill_l, pill_t, pill_l + pill_w, pill_b),
+                        colors.accent,
+                        pill_w * 0.5,
+                    );
+                }
+                let text_right = if spec.selected {
+                    width - 36.0
+                } else {
+                    width - 14.0
+                };
+                if spec.selected {
+                    drawing::text_single_line_semibold(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(16.0, 5.0, text_right, 27.0),
+                        14.0,
+                        foreground,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                } else {
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(16.0, 5.0, text_right, 27.0),
+                        14.0,
+                        foreground,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                }
                 drawing::text_single_line(
                     app,
                     target,
                     &spec.subtitle,
-                    rect_f(14.0, 30.0, text_right, height - 6.0),
+                    rect_f(16.0, 27.0, text_right, height - 5.0),
                     12.0,
                     colors.muted,
                     Alignment::Leading,
@@ -354,20 +577,31 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                     app,
                     target,
                     &spec.icon,
-                    rect_f(12.0, 0.0, 26.0, height),
+                    rect_f(10.0, 0.0, 24.0, height),
                     12.0,
                     foreground,
                     Alignment::Center,
                     ICON_FONT,
                 );
-                drawing::text(
+                drawing::text_single_line(
                     app,
                     target,
                     &spec.label,
-                    rect_f(32.0, 0.0, width - 8.0, height),
+                    rect_f(29.0, 0.0, width - 8.0, height),
                     13.0,
                     foreground,
                     Alignment::Leading,
+                    DEFAULT_FONT,
+                );
+            } else if segment && spec.selected {
+                drawing::text_semibold(
+                    app,
+                    target,
+                    &spec.label,
+                    rect_f(0.0, 0.0, width, height - 2.0),
+                    13.0,
+                    foreground,
+                    Alignment::Center,
                     DEFAULT_FONT,
                 );
             } else {
@@ -461,6 +695,8 @@ pub fn sync(
             || btn.dpi != dpi
             || btn.spec.label != spec.label
             || btn.spec.subtitle != spec.subtitle
+            || btn.spec.value != spec.value
+            || btn.spec.accessory != spec.accessory
             || btn.spec.style != spec.style
             || btn.spec.enabled != spec.enabled
             || btn.spec.icon != spec.icon
@@ -493,20 +729,17 @@ pub fn sync(
             let bounds = btn.spec.bounds;
             let clip = btn.spec.clip;
             let scale = dpi as f32 / 96.0;
+            let px_x = (bounds.left * scale).round();
+            let px_y = (bounds.top * scale).round();
             let mut local_clip = rect_f(
-                (clip.left - bounds.left).max(0.0) * scale,
-                (clip.top - bounds.top).max(0.0) * scale,
-                (bounds.right.min(clip.right) - bounds.left).max(0.0) * scale,
-                (bounds.bottom.min(clip.bottom) - bounds.top).max(0.0) * scale,
+                ((clip.left * scale).round() - px_x).max(0.0),
+                ((clip.top * scale).round() - px_y).max(0.0),
+                ((bounds.right.min(clip.right) * scale).round() - px_x).max(0.0),
+                ((bounds.bottom.min(clip.bottom) * scale).round() - px_y).max(0.0),
             );
             local_clip.left = local_clip.left.min(local_clip.right);
             local_clip.top = local_clip.top.min(local_clip.bottom);
-            composition::place(
-                &btn.root,
-                bounds.left * scale,
-                bounds.top * scale,
-                local_clip,
-            )?;
+            composition::place(&btn.root, px_x, px_y, local_clip)?;
         }
         btn.dpi = dpi;
     }

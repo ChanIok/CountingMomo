@@ -2,13 +2,13 @@
 
 # CountingMomo
 
-Clothing collection data export tool for *Infinity Nikki*. Scan the in-game compendium with one click to quickly export your wardrobe collection progress.
+Clothing collection data export tool for *Infinity Nikki*. Scan the in-game **Compendium**, **Sketches**, and **Glow Up** screens with one click to export your wardrobe collection and progression.
 
 ## About
 
-- **Fully Automated**: Automatically switches clothing categories and scrolls through pages to scan.
+- **Fully Automated**: Automatically switches categories and scrolls pages across Compendium, Sketches, and Glow Up modes.
 
-- **Vision-Based**: Pure screen capture and visual detection - no reading game memory.
+- **Vision-Based**: Pure screen capture and visual detection - no reading game memory; supports selecting a custom target window.
 
 - **Lightweight & Native**: Built entirely in Rust with GPU-accelerated frame capture and zero external CV dependencies.
 
@@ -16,18 +16,47 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game comp
 
 > **System Requirements**: Windows 10 (version 2004 or later).
 
-1. In the game, open **Pear-Pal → Compendium → Search**.
-2. Launch the application and click **Start scan** on the main window (default stop key: **F10**).
-3. Once scanning completes, click **Copy result** (can be pasted directly into [NUAN5.PRO](https://nuan5.pro/data)).
+1. Open the corresponding screen in the game:
+   - **Compendium**: Pear-Pal → Compendium → Search
+   - **Sketches**: Pear-Pal → Sketches (Miracle and Legendary Outfits are not supported; enter them manually)
+   - **Glow Up**: Pear-Pal → Glow Up (with no filters enabled)
+2. Launch CountingMomo, choose the matching mode, and click **Start scan** (default stop key: **F10**). Use **Window** in the header if you want to target a custom window such as a remote stream.
+3. Once scanning completes, click **Copy result** or **Save JSON** (can be pasted or imported directly into [NUAN5.PRO](https://nuan5.pro/data)).
+
+> Sketches and Glow Up modes use the icon catalog at `resources/scan/catalog.bin` (bundled in releases; for local builds or manual updates, download [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) to `resources/scan/catalog.bin` or `data/catalog.bin`).
 
 ## Output Format
 
-The exported data maps category keys to `[0, 1]` arrays (`1` for owned, `0` for unowned), strictly ordered as they appear in the in-game compendium:
+- **Compendium**: Category keys mapped to `[0, 1]` arrays (`1` owned, `0` unowned), ordered as they appear in-game:
 
 ```json
 {
-  "hair": [0, 1, 0, 1],
-  "dresses": [1, 0, 0, 1]
+  "type": "compendium",
+  "version": 1,
+  "categories": {
+    "hair": [0, 1, 0, 1],
+    "dresses": [1, 0, 0, 1]
+  }
+}
+```
+
+- **Sketches**: List of owned sketch IDs:
+
+```json
+{
+  "type": "sketches",
+  "version": 1,
+  "sketches": [123456, 234567]
+}
+```
+
+- **Glow Up**: Map of clothing IDs to Glow Up levels (`0`–`11`):
+
+```json
+{
+  "type": "levels",
+  "version": 1,
+  "clothes": { "123456": 11, "234567": 5 }
 }
 ```
 

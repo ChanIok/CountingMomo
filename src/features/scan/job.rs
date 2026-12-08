@@ -6,18 +6,23 @@ use std::time::Instant;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 use crate::core::{AppState, Error, arg, error, error_with, with_detail};
+use crate::features::result::ExportData;
 use crate::features::scan::capture::{self, CaptureState};
 use crate::features::scan::control;
 use crate::features::scan::diagnostics;
 use crate::features::scan::pages;
 use crate::features::scan::progress::post_scan_update;
+use crate::features::scan::rejuvenate;
 use crate::features::scan::runtime::{self, ScanInterrupt};
+use crate::features::scan::sketches;
 use crate::features::scan::state::{Request, Session, WorkerContext};
-use crate::features::scan::types::{Outcome, Phase, Progress};
+use crate::features::scan::types::{Outcome, Phase, Progress, ScanMode};
 use crate::features::window;
 
 pub fn execute(ctx: &mut WorkerContext) -> Outcome {
+    let mode = ctx.request.mode;
     let mut outcome = Outcome {
+        mode,
         status: Phase::Failed,
         ..Default::default()
     };
@@ -36,22 +41,34 @@ pub fn execute(ctx: &mut WorkerContext) -> Outcome {
         outcome.status = Phase::Failed;
         outcome.message = err;
     } else {
-        let run = (|| -> Result<(), ScanInterrupt> {
-            runtime::prepare_window(ctx)?;
-            runtime::start_capture(ctx)?;
-            runtime::enter_menu(ctx)?;
-            let catalog = runtime::catalog(ctx);
-            for group in &catalog.groups {
-                runtime::expand(ctx, group)?;
-                for icon in &group.categories {
-                    runtime::select(ctx, group, icon)?;
-                    let values = pages::read_all_pages(ctx)?;
-                    runtime::accept(ctx, icon.definition.id, values);
+        let run = match mode {
+            ScanMode::Compendium => (|| -> Result<(), ScanInterrupt> {
+                runtime::prepare_window(ctx)?;
+                runtime::start_capture(ctx)?;
+                runtime::enter_menu(ctx)?;
+                let catalog = runtime::catalog(ctx);
+                for group in &catalog.groups {
+                    runtime::expand(ctx, group)?;
+                    for icon in &group.categories {
+                        runtime::select(ctx, group, icon)?;
+                        let values = pages::read_all_pages(ctx)?;
+                        runtime::accept(ctx, icon.definition.id, values);
+                    }
                 }
-            }
-            runtime::publish(ctx);
-            Ok(())
-        })();
+                ctx.session.export =
+                    ExportData::Compendium(std::mem::take(&mut ctx.session.results));
+                runtime::publish(ctx);
+                Ok(())
+            })(),
+            ScanMode::Sketches => (|| -> Result<(), ScanInterrupt> {
+                runtime::prepare_catalog_window(ctx)?;
+                sketches::run(ctx)
+            })(),
+            ScanMode::Rejuvenate => (|| -> Result<(), ScanInterrupt> {
+                runtime::prepare_catalog_window(ctx)?;
+                rejuvenate::run(ctx)
+            })(),
+        };
 
         match run {
             Ok(()) => completed = true,
@@ -89,8 +106,74 @@ pub fn execute(ctx: &mut WorkerContext) -> Outcome {
 
     if completed {
         outcome.status = Phase::Completed;
-        outcome.categories = std::mem::take(&mut ctx.session.results);
+        outcome.export = std::mem::take(&mut ctx.session.export);
         outcome.summaries = std::mem::take(&mut ctx.session.summaries);
+    }
+
+    if !ctx.session.trace.sanity_issues.is_empty() {
+        let issues = &ctx.session.trace.sanity_issues;
+        let count = issues.len();
+        let mut tags: Vec<&'static str> = Vec::new();
+        let mut push_tag = |label: &'static str| {
+            if !tags.contains(&label) {
+                tags.push(label);
+            }
+        };
+        for issue in issues {
+            if issue.contains("unresolved_cards") {
+                push_tag("未识别项/unresolved");
+            }
+            if issue.contains("low_confidence_cards") {
+                push_tag("低置信度/low_confidence");
+            }
+            if issue.contains("switch_no_change") {
+                push_tag("切换未生效/switch");
+            }
+            if issue.contains("stalled") || issue.contains("right_btn_obscured") {
+                push_tag("滚动中断/stalled");
+            }
+            if issue.contains("duplicate_row") || issue.contains("cross_category_duplicate") {
+                push_tag("重复行/duplicate");
+            }
+            if issue.contains("grid_hole")
+                || issue.contains("partial_row")
+                || issue.contains("skipped_rows")
+            {
+                push_tag("漏项或残缺行/missing");
+            }
+            if issue.contains("missing_pending") {
+                push_tag("漏扫待查套装/missing_pending");
+            }
+            if issue.contains("q_order") {
+                push_tag("部件顺序异常/q_order");
+            }
+            if issue.contains("no_items_matched") {
+                push_tag("匹配为0/empty");
+            }
+        }
+        let summary_tags = if tags.is_empty() {
+            "sanity".to_string()
+        } else {
+            tags.join("、")
+        };
+        let preview = issues
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let warning = with_detail(
+            error_with(
+                "error.scan.sanity_warning",
+                vec![arg(count), arg(summary_tags)],
+            ),
+            preview,
+        );
+        if outcome.warning.is_empty() {
+            outcome.warning = warning;
+        } else {
+            outcome.warning.related.push(warning);
+        }
     }
 
     outcome

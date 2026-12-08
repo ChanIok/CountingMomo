@@ -42,7 +42,7 @@ use crate::features::scan::state::{SafeHandle, ScanControl, WorkerContext};
 use crate::features::scan::types::BoxRect;
 use crate::vision::{BgrImage, Rect};
 
-const FRAME_POOL_SIZE: i32 = 1;
+const FRAME_POOL_SIZE: i32 = 2;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Settings {
@@ -50,6 +50,10 @@ pub struct Settings {
     pub height: i32,
     pub comparison_rect: BoxRect,
     pub stable_seconds: f64,
+    /// 0 for exact bit-level comparison; >0 for per-channel (0..=255) tolerance.
+    pub channel_tolerance: u8,
+    /// Fraction of pixels in `comparison_rect` allowed to exceed `channel_tolerance`.
+    pub max_diff_fraction: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +155,6 @@ fn client_box(
 
 fn process_frame<F>(
     capture: &mut CaptureState,
-    frame_ready: HANDLE,
     frame: &mut Option<Direct3D11CaptureFrame>,
     deadline: Instant,
     check: &F,
@@ -229,20 +232,21 @@ where
         bottom: area.y + area.height,
     };
 
-    let Some(changed) =
-        comparison::update(capture, frame_ready, &texture, client, deadline, check)?
-    else {
+    let Some(changed) = comparison::update(capture, &texture, client, deadline, check)? else {
         return Ok(None);
     };
 
     let gpu = &mut capture.comparison;
+    gpu.last_accepted_source = source;
     if changed {
         gpu.awaiting_change = false;
         gpu.stable_since_source = source;
+        gpu.stable_since_wall = Some(Instant::now());
     } else if gpu.awaiting_change {
         return Ok(None);
     } else if gpu.stable_since_source == 0 {
         gpu.stable_since_source = source;
+        gpu.stable_since_wall = Some(Instant::now());
     }
 
     let stable_seconds = (source - gpu.stable_since_source) as f64 / 10_000_000.0;
@@ -250,6 +254,21 @@ where
         return Ok(None);
     }
 
+    readback_texture(capture, &texture, client, source, deadline, check)
+}
+
+fn readback_texture<F>(
+    capture: &CaptureState,
+    texture: &ID3D11Texture2D,
+    client: RECT,
+    source: i64,
+    deadline: Instant,
+    check: &F,
+) -> Result<Option<Frame>, Error>
+where
+    F: Fn() -> Result<(), Error>,
+{
+    let settings = capture.settings;
     {
         let context = capture.context.as_ref().unwrap();
         let staging = capture.staging.as_ref().unwrap();
@@ -262,11 +281,11 @@ where
             back: 1,
         };
         unsafe {
-            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&src_box));
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, Some(&src_box));
         }
     }
 
-    if !comparison::finish(capture, frame_ready, deadline, check)? {
+    if !comparison::finish(capture, deadline, check)? {
         return Ok(None);
     }
 
@@ -293,13 +312,44 @@ where
     }))
 }
 
-fn read_frame<F>(
-    capture: &mut CaptureState,
-    frame_ready: HANDLE,
-    after_source_time: i64,
+pub fn read_reference<F>(
+    capture: &CaptureState,
     deadline: Instant,
     check: &F,
 ) -> Result<Option<Frame>, Error>
+where
+    F: Fn() -> Result<(), Error>,
+{
+    if !capture.comparison.reference_valid {
+        return Ok(None);
+    }
+    let reference = capture
+        .comparison
+        .reference
+        .as_ref()
+        .ok_or_else(|| error("error.capture.not_started"))?;
+    let client = RECT {
+        left: 0,
+        top: 0,
+        right: capture.settings.width,
+        bottom: capture.settings.height,
+    };
+    readback_texture(
+        capture,
+        reference,
+        client,
+        capture.comparison.last_accepted_source,
+        deadline,
+        check,
+    )
+}
+
+fn read_frame<F>(
+    capture: &mut CaptureState,
+    after_source_time: i64,
+    deadline: Instant,
+    check: &F,
+) -> Result<(bool, Option<Frame>), Error>
 where
     F: Fn() -> Result<(), Error>,
 {
@@ -316,6 +366,7 @@ where
         }
     };
 
+    let had_frame = frame.is_some();
     let mut result: Result<Option<Frame>, Error> = Ok(None);
     if let Some(f) = frame.as_ref() {
         match f.SystemRelativeTime() {
@@ -323,7 +374,7 @@ where
                 let relative = ts.duration;
                 if relative > after_source_time.max(capture.last_source_time) {
                     capture.last_source_time = relative;
-                    result = process_frame(capture, frame_ready, &mut frame, deadline, check);
+                    result = process_frame(capture, &mut frame, deadline, check);
                 }
             }
             Err(err) => {
@@ -343,7 +394,7 @@ where
         }
     }
 
-    result
+    result.map(|out| (had_frame, out))
 }
 
 pub fn source_time() -> i64 {
@@ -529,6 +580,7 @@ where
         .ok_or_else(|| error("error.capture.not_started"))?;
 
     capture.comparison.stable_since_source = 0;
+    capture.comparison.stable_since_wall = None;
     capture.comparison.awaiting_change = require_change;
 
     loop {
@@ -541,12 +593,35 @@ where
             return Ok(None);
         }
 
+        // Always drain any frame already queued in the WGC pool before waiting on `frame_ready`.
+        let (had_frame, frame) = read_frame(capture, after_source_time, deadline, &check)?;
+        if let Some(frame) = frame {
+            check()?;
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            return Ok(Some(frame));
+        }
+        if had_frame {
+            continue;
+        }
+
         let remaining = deadline
-            .saturating_duration_since(now)
+            .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(50));
         let millis = remaining.as_millis().max(1) as u32;
         let waited = unsafe { WaitForSingleObject(frame_ready, millis) };
         if waited == WAIT_TIMEOUT {
+            // Remote streams (e.g. Moonlight) pause frame delivery once the image stops changing.
+            let idle_ready = !capture.comparison.awaiting_change
+                && capture.comparison.reference_valid
+                && capture.comparison.last_accepted_source > after_source_time
+                && capture.comparison.stable_since_wall.is_some_and(|since| {
+                    since.elapsed().as_secs_f64() >= capture.settings.stable_seconds
+                });
+            if idle_ready {
+                return read_reference(capture, deadline, &check);
+            }
             continue;
         }
         if waited == WAIT_FAILED {
@@ -556,22 +631,6 @@ where
                 format!("Win32={code}"),
             ));
         }
-
-        check()?;
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-
-        let Some(frame) = read_frame(capture, frame_ready, after_source_time, deadline, &check)?
-        else {
-            continue;
-        };
-
-        check()?;
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        return Ok(Some(frame));
     }
 }
 

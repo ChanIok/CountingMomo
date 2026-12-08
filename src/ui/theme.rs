@@ -41,6 +41,10 @@ pub struct Palette {
     pub soft: D2D1_COLOR_F,
     pub soft_hover: D2D1_COLOR_F,
     pub soft_pressed: D2D1_COLOR_F,
+    pub track: D2D1_COLOR_F,
+    pub selected_fill: D2D1_COLOR_F,
+    pub selected_border: D2D1_COLOR_F,
+    pub scrollbar: D2D1_COLOR_F,
     pub danger: D2D1_COLOR_F,
 }
 
@@ -66,6 +70,15 @@ const fn rgb_hex(hex: u32) -> D2D1_COLOR_F {
     let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
     let b = (hex & 0xFF) as f32 / 255.0;
     rgba(r, g, b, 1.0)
+}
+
+fn blend(base: D2D1_COLOR_F, tint: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    rgba(
+        base.r + (tint.r - base.r) * t,
+        base.g + (tint.g - base.g) * t,
+        base.b + (tint.b - base.b) * t,
+        1.0,
+    )
 }
 
 fn from_colorref(value: u32) -> D2D1_COLOR_F {
@@ -252,6 +265,12 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
         } else {
             rgba(0.0, 0.0, 0.0, 0.09)
         },
+        track: rgb_hex(if dark { 0x1E1E1E } else { 0xF2F2F2 }),
+        scrollbar: if dark {
+            rgba(1.0, 1.0, 1.0, 0.28)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.24)
+        },
         danger: rgb_hex(if dark { 0xF85149 } else { 0xC72E0F }),
         ..Default::default()
     };
@@ -274,6 +293,10 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
         result.soft = from_colorref(unsafe { GetSysColor(COLOR_BTNFACE) });
         result.soft_hover = result.soft;
         result.soft_pressed = result.soft;
+        result.track = result.soft;
+        result.selected_fill = result.soft;
+        result.selected_border = result.accent;
+        result.scrollbar = result.text;
         result.danger = result.text;
     } else {
         let settings = state
@@ -284,6 +307,16 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
             .ok_or_else(|| error("error.theme.read_failed"))?;
         apply_accent(&mut result, &settings)
             .map_err(|err| with_detail(error("error.theme.read_failed"), err.message()))?;
+        result.selected_fill = blend(
+            result.secondary,
+            result.accent,
+            if dark { 0.14 } else { 0.06 },
+        );
+        result.selected_border = blend(
+            result.secondary_border,
+            result.accent,
+            if dark { 0.48 } else { 0.42 },
+        );
     }
 
     state.theme.borrow_mut().colors = result;

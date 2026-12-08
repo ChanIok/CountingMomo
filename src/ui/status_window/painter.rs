@@ -125,9 +125,9 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
             let scale = window.dpi as f32 / 96.0;
             composition::place(
                 &window.indicator.node,
-                20.0 * scale,
-                indicator_top * scale,
-                rect_f(0.0, 0.0, INDICATOR_SIZE * scale, INDICATOR_SIZE * scale),
+                (20.0 * scale).round(),
+                (indicator_top * scale).round(),
+                rect_f(0.0, 0.0, size as f32, size as f32),
             )?;
         }
 

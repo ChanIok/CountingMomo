@@ -69,16 +69,21 @@ pub enum Page {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
     pub page: Page,
+    pub mode: scan::ScanMode,
+    pub result_mode: scan::ScanMode,
     pub phase: scan::Phase,
     pub category: String,
     pub message: String,
     pub notice: String,
     pub warning: String,
+    pub warning_summary: String,
     pub theme_label: String,
     pub repository_label: String,
     pub language_label: String,
     pub stop_key_label: String,
-    pub stop_key_button_label: String,
+    pub stop_key_value: String,
+    pub recording_stop_key: bool,
+    pub debug_diagnostics: bool,
     pub hotkey_warning: String,
     pub hotkey_available: bool,
     pub focused: Action,
@@ -97,12 +102,13 @@ pub struct View {
     pub selected_hwnd: isize,
     pub window_count: i32,
     pub window_list_revision: u64,
+    pub catalog_status: scan::catalog::CatalogStatus,
 }
 
 pub struct State {
     pub notice: Error,
     pub notice_until: Option<Instant>,
-    pub copied: bool,
+    pub copied_mode: Option<scan::ScanMode>,
     pub closing: bool,
     pub hwnd: HWND,
     pub taskbar_message: u32,
@@ -128,6 +134,7 @@ pub struct State {
     pub window_candidates: Vec<window::WindowInfo>,
     pub window_list_revision: u64,
     pub last_auto_probe: Option<Instant>,
+    pub catalog_status: scan::catalog::CatalogStatus,
 }
 
 impl Default for State {
@@ -135,7 +142,7 @@ impl Default for State {
         Self {
             notice: Error::default(),
             notice_until: None,
-            copied: false,
+            copied_mode: None,
             closing: false,
             hwnd: HWND::default(),
             taskbar_message: 0,
@@ -164,6 +171,7 @@ impl Default for State {
             window_candidates: Vec::new(),
             window_list_revision: 0,
             last_auto_probe: None,
+            catalog_status: scan::catalog::CatalogStatus::Missing,
         }
     }
 }
@@ -262,11 +270,11 @@ fn record_stop_key(state: &AppState, message: u32, key: WPARAM, flags: LPARAM) -
 
 fn expire_feedback(state: &AppState) {
     let mut mw = state.main_window.borrow_mut();
-    if (!mw.notice.is_empty() || mw.copied)
+    if (!mw.notice.is_empty() || mw.copied_mode.is_some())
         && mw.notice_until.is_some_and(|until| Instant::now() >= until)
     {
         mw.notice = Error::default();
-        mw.copied = false;
+        mw.copied_mode = None;
     }
 }
 
@@ -297,9 +305,12 @@ fn build_view(state: &AppState) -> View {
 
     let stop_key = settings.values.stop_key;
     let stop_key_text = format!("F{stop_key}");
+    let mode_outcome = res.get(scan.mode);
 
     let mut view = View {
         page: mw.page,
+        mode: scan.mode,
+        result_mode: mode_outcome.map_or(scan.mode, |last| last.mode),
         phase: scan.phase,
         category: if scan.progress.category.is_empty() {
             String::new()
@@ -313,6 +324,7 @@ fn build_view(state: &AppState) -> View {
         },
         notice: i18n::tr_error(state, &mw.notice),
         warning: String::new(),
+        warning_summary: String::new(),
         theme_label: match settings.values.theme.as_str() {
             "system" => i18n::tr(state, "settings.theme_system"),
             "light" => i18n::tr(state, "settings.theme_light"),
@@ -325,7 +337,7 @@ fn build_view(state: &AppState) -> View {
             i18n::tr(state, "settings.language_english")
         },
         stop_key_label: stop_key_text.clone(),
-        stop_key_button_label: if mw.recording_stop_key {
+        stop_key_value: if mw.recording_stop_key {
             if mw.stop_key_candidate != 0 {
                 i18n::tr_with(
                     state,
@@ -336,8 +348,10 @@ fn build_view(state: &AppState) -> View {
                 i18n::tr(state, "settings.stop_key_press")
             }
         } else {
-            i18n::tr_with(state, "settings.stop_key", vec![arg(&stop_key_text)])
+            stop_key_text.clone()
         },
+        recording_stop_key: mw.recording_stop_key,
+        debug_diagnostics: settings.values.debug_diagnostics,
         hotkey_warning: i18n::tr_with(state, "scan.hotkey_unavailable", vec![arg(&stop_key_text)]),
         hotkey_available: scan.hotkey_available,
         focused: mw.focused,
@@ -347,15 +361,16 @@ fn build_view(state: &AppState) -> View {
         owned: 0,
         elapsed: 0,
         completed_seconds: 0.0,
-        has_success: res.last_success.is_some(),
+        has_success: mode_outcome.is_some(),
         diagnostic: !scan.diagnostic.as_os_str().is_empty(),
-        copied: mw.copied,
+        copied: mw.copied_mode == Some(scan.mode),
         target_selected,
         target_valid,
         target_label,
         selected_hwnd,
         window_count: mw.window_candidates.len() as i32,
         window_list_revision: mw.window_list_revision,
+        catalog_status: mw.catalog_status.clone(),
     };
 
     if matches!(scan.phase, scan::Phase::Running | scan::Phase::Stopping)
@@ -364,8 +379,22 @@ fn build_view(state: &AppState) -> View {
         view.elapsed = started.elapsed().as_secs() as i64;
     }
 
-    if let Some(last) = &res.last_success {
+    if let Some(last) = mode_outcome {
         view.warning = i18n::tr_error(state, &last.warning);
+        if !last.warning.is_empty() {
+            let mut parts = Vec::new();
+            let head = i18n::text_message(i18n::current(state), &last.warning.message);
+            if !head.is_empty() {
+                parts.push(head);
+            }
+            for rel in &last.warning.related {
+                let text = i18n::text_message(i18n::current(state), &rel.message);
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            view.warning_summary = parts.join("\n");
+        }
         view.completed_seconds = last.elapsed_seconds;
         view.summary_count = last.summaries.len() as i32;
         for summary in &last.summaries {
@@ -490,6 +519,15 @@ fn command(state: &AppState, id: Action) {
                 return;
             }
         }
+        Action::SelectMode(new_mode) if !scan::running(state) => {
+            let changed = state.scan.borrow_mut().switch_mode(new_mode);
+            if changed {
+                settings::set_mode(state, new_mode);
+                let mut mw = state.main_window.borrow_mut();
+                mw.scroll_y = 0.0;
+                mw.wheel_delta = 0;
+            }
+        }
         Action::Back => {
             state.main_window.borrow_mut().page = Page::Main;
         }
@@ -520,6 +558,9 @@ fn command(state: &AppState, id: Action) {
             let mut mw = state.main_window.borrow_mut();
             mw.recording_stop_key = true;
             mw.stop_key_candidate = 0;
+        }
+        Action::DebugDiagnostics => {
+            settings::toggle_debug_diagnostics(state);
         }
         _ => {}
     }
@@ -714,11 +755,10 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
             let should_cancel = {
                 let mw = state.main_window.borrow();
-                !mw.closing
-                    && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
-                    && mw.composition.target.is_some()
+                !mw.closing && active_state == WA_INACTIVE && mw.composition.target.is_some()
             };
             if should_cancel {
                 let cancelled = {
@@ -738,6 +778,8 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     failed(state, err);
                     return LRESULT(0);
                 }
+            } else if active_state != WA_INACTIVE && !state.main_window.borrow().closing {
+                refresh_catalog_status(state);
             }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
@@ -794,15 +836,19 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                             Action::Theme
                                 | Action::Language
                                 | Action::StopKey
+                                | Action::DebugDiagnostics
                                 | Action::Primary
                                 | Action::SelectAutoWindow
                                 | Action::SelectWindow(_)
+                                | Action::SelectMode(_)
                         ) {
-                            if top < layout::HEADER_BOTTOM {
-                                mw.scroll_y = (mw.scroll_y + top - layout::HEADER_BOTTOM).max(0.0);
+                            let vp = mw.layout.scroll_viewport;
+                            if top < vp.top {
+                                mw.scroll_y = (mw.scroll_y + top - vp.top).max(0.0);
                             }
-                            if bottom > mw.layout.body_bottom {
-                                mw.scroll_y += bottom - mw.layout.body_bottom;
+                            if bottom > vp.bottom {
+                                mw.scroll_y =
+                                    (mw.scroll_y + bottom - vp.bottom).min(mw.layout.max_scroll());
                             }
                             mw.redraw = true;
                         }
@@ -876,8 +922,8 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 let steps = mw.wheel_delta / WHEEL_DELTA as i32;
                 mw.wheel_delta %= WHEEL_DELTA as i32;
                 let previous = mw.scroll_y;
-                let max_scroll = (mw.layout.content_height - mw.layout.body_bottom).max(0.0);
-                mw.scroll_y = (previous - steps as f32 * 96.0).clamp(0.0, max_scroll);
+                let max_scroll = mw.layout.max_scroll();
+                mw.scroll_y = (previous - steps as f32 * 56.0).clamp(0.0, max_scroll);
                 if mw.scroll_y != previous {
                     mw.redraw = true;
                     true
@@ -1102,6 +1148,22 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+pub fn refresh_catalog_status(state: &AppState) {
+    let status = scan::catalog::inspect_metadata();
+    let changed = {
+        let mut mw = state.main_window.borrow_mut();
+        if mw.catalog_status != status {
+            mw.catalog_status = status;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        refresh(state);
+    }
+}
+
 pub fn update_theme(state: &AppState) -> Result<(), Error> {
     theme::refresh(state)?;
     let colors = theme::resolve(state);
@@ -1171,6 +1233,7 @@ pub fn refresh(state: &AppState) {
         let mut relayout = false;
         if mw.view != next {
             relayout = mw.view.page != next.page
+                || mw.view.mode != next.mode
                 || mw.view.phase != next.phase
                 || mw.view.hotkey_available != next.hotkey_available
                 || mw.view.has_success != next.has_success
@@ -1212,7 +1275,7 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     }
 
     let dpi = unsafe { GetDpiForSystem() };
-    let rect = outer_rect(560, 408, dpi);
+    let rect = outer_rect(560, 456, dpi);
     let mut width = rect.right - rect.left;
     let mut height = rect.bottom - rect.top;
 
@@ -1257,6 +1320,7 @@ pub fn create(state: &AppState) -> Result<(), Error> {
         ));
     }
 
+    state.main_window.borrow_mut().catalog_status = scan::catalog::inspect_metadata();
     update_theme(state)?;
     refresh(state);
     Ok(())
@@ -1322,7 +1386,7 @@ pub fn update_language(state: &AppState) {
 pub fn notify(state: &AppState, msg: Error) {
     {
         let mut mw = state.main_window.borrow_mut();
-        mw.copied = false;
+        mw.copied_mode = None;
         mw.notice = msg;
         mw.notice_until = Some(Instant::now() + Duration::from_secs(6));
     }
@@ -1484,6 +1548,93 @@ mod tests {
         assert!(state.window.borrow().selected.is_none());
         assert!(!state.main_window.borrow().graphics_failed);
         assert!(!state.main_window.borrow().closing);
+
+        // Test switching scan modes cleanly on the Main page.
+        for idx in [1usize, 2, 0] {
+            let (mx, my) = {
+                let mw = state.main_window.borrow();
+                let scale = mw.dpi as f32 / 96.0;
+                let b = mw.layout.mode_buttons[idx];
+                (
+                    ((b.left + b.right) * 0.5 * scale) as i32,
+                    ((b.top + b.bottom) * 0.5 * scale) as i32,
+                )
+            };
+            let m_lparam = pack_point(mx, my);
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(m_lparam));
+                SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(m_lparam));
+                SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(m_lparam));
+                SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            let expected = match idx {
+                1 => scan::ScanMode::Sketches,
+                2 => scan::ScanMode::Rejuvenate,
+                _ => scan::ScanMode::Compendium,
+            };
+            assert_eq!(state.scan.borrow().mode, expected);
+            assert!(!state.main_window.borrow().graphics_failed);
+        }
+
+        // Verify per-tab state persistence across tab switches.
+        {
+            let mut s = state.scan.borrow_mut();
+            s.switch_mode(scan::ScanMode::Rejuvenate);
+            s.phase = scan::Phase::Completed;
+            s.save_current_session();
+        }
+        state.result.borrow_mut().set(scan::Outcome {
+            mode: scan::ScanMode::Rejuvenate,
+            status: scan::Phase::Completed,
+            summaries: vec![scan::types::CategorySummary {
+                id: "hair".to_string(),
+                count: 4214,
+                owned: 500,
+            }],
+            ..Default::default()
+        });
+        refresh(&state);
+        assert_eq!(
+            state.main_window.borrow().view.phase,
+            scan::Phase::Completed
+        );
+        assert!(state.main_window.borrow().view.has_success);
+
+        command(&state, Action::SelectMode(scan::ScanMode::Sketches));
+        assert_eq!(
+            state.main_window.borrow().view.mode,
+            scan::ScanMode::Sketches
+        );
+        assert_eq!(state.main_window.borrow().view.phase, scan::Phase::Ready);
+        assert!(!state.main_window.borrow().view.has_success);
+
+        command(&state, Action::SelectMode(scan::ScanMode::Rejuvenate));
+        assert_eq!(
+            state.main_window.borrow().view.mode,
+            scan::ScanMode::Rejuvenate
+        );
+        assert_eq!(
+            state.main_window.borrow().view.phase,
+            scan::Phase::Completed
+        );
+        assert!(state.main_window.borrow().view.has_success);
+        assert_eq!(state.main_window.borrow().view.total, 4214);
+        assert_eq!(state.main_window.borrow().view.owned, 500);
+
+        // Verify Ready catalog badge renders cleanly in both locales.
+        state.main_window.borrow_mut().catalog_status =
+            scan::catalog::CatalogStatus::Ready(scan::catalog::CatalogMetadata {
+                game_version: "3.0.1".to_string(),
+                generated_at: 1_796_701_500,
+            });
+        refresh(&state);
+        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!state.main_window.borrow().graphics_failed);
+
+        i18n::set_language(&state, Language::EnUs);
+        update_language(&state);
+        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!state.main_window.borrow().graphics_failed);
 
         destroy(&state);
         drop(state);

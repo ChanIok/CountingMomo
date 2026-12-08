@@ -28,7 +28,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg, error, with_detail};
-use crate::features::scan::{Phase, Stage};
+use crate::features::scan::{Phase, ScanMode, Stage};
 use crate::features::{result, scan};
 use crate::ui::backdrop;
 use crate::ui::button::{self, Action};
@@ -51,6 +51,7 @@ pub struct State {
     pub success: bool,
     pub copied: bool,
     pub failed: bool,
+    pub mode: ScanMode,
     pub title: String,
     pub detail: String,
     pub hint: String,
@@ -74,6 +75,7 @@ impl Default for State {
             success: false,
             copied: false,
             failed: false,
+            mode: ScanMode::Compendium,
             title: String::new(),
             detail: String::new(),
             hint: String::new(),
@@ -85,7 +87,7 @@ impl Default for State {
     }
 }
 
-fn position(anchor: HWND, dpi: u32) -> Option<RECT> {
+fn position(anchor: HWND, dpi: u32, top_right: bool) -> Option<RECT> {
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -97,11 +99,16 @@ fn position(anchor: HWND, dpi: u32) -> Option<RECT> {
     let width = unsafe { MulDiv(380, dpi as i32, 96) };
     let height = unsafe { MulDiv(140, dpi as i32, 96) };
     let margin = unsafe { MulDiv(16, dpi as i32, 96) };
+    let top = if top_right {
+        monitor.rcWork.top + margin
+    } else {
+        monitor.rcWork.bottom - height - margin
+    };
     Some(RECT {
         left: monitor.rcWork.right - width - margin,
-        top: monitor.rcWork.bottom - height - margin,
+        top,
         right: monitor.rcWork.right - margin,
-        bottom: monitor.rcWork.bottom - margin,
+        bottom: top + height,
     })
 }
 
@@ -209,8 +216,13 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             }
 
             if pointer_result.action == Action::Copy {
-                result::copy(state);
+                let mode = state.status_window.borrow().mode;
+                result::copy_mode(state, mode);
             } else if pointer_result.action == Action::View {
+                let mode = state.status_window.borrow().mode;
+                if !scan::running(state) {
+                    state.scan.borrow_mut().switch_mode(mode);
+                }
                 main_window::show(state);
                 hide(state);
             }
@@ -472,23 +484,40 @@ pub fn refresh(state: &AppState, finished: bool) {
     } else {
         hwnd
     };
-    let Some(rect) = position(anchor, dpi) else {
+    let top_right = active && state.scan.borrow().request.mode == ScanMode::Sketches;
+    let Some(rect) = position(anchor, dpi, top_right) else {
         hide(state);
         return;
     };
 
+    let toast_mode = if active {
+        state.scan.borrow().request.mode
+    } else {
+        state.status_window.borrow().mode
+    };
     let (phase, progress, hotkey_registered, stop_key) = {
         let s = state.scan.borrow();
+        let phase = if active {
+            s.phase
+        } else {
+            s.sessions[toast_mode.index()].phase
+        };
         (
-            s.phase,
+            phase,
             s.progress.clone(),
             s.hotkey_registered,
             s.request.stop_key,
         )
     };
     let success = !active && phase == Phase::Completed;
-    let is_failed = phase == Phase::Failed;
-    let copied = state.main_window.borrow().copied;
+    let has_warning = success
+        && state
+            .result
+            .borrow()
+            .get(toast_mode)
+            .is_some_and(|last| !last.warning.is_empty());
+    let is_failed = phase == Phase::Failed || has_warning;
+    let copied = state.main_window.borrow().copied_mode == Some(toast_mode);
 
     let mut title = if active {
         if phase == Phase::Stopping {
@@ -496,6 +525,8 @@ pub fn refresh(state: &AppState, finished: bool) {
         } else {
             i18n::tr(state, "scan.running")
         }
+    } else if has_warning {
+        i18n::tr(state, "scan.completed_warning")
     } else if success {
         i18n::tr(state, "scan.completed")
     } else if phase == Phase::Stopped {
@@ -522,13 +553,11 @@ pub fn refresh(state: &AppState, finished: bool) {
                 ],
             )
         }
+    } else if has_warning {
+        i18n::tr(state, "scan.warning_toast_detail")
     } else if success {
-        if let Some(last) = state.result.borrow().last_success.as_ref() {
-            i18n::tr_with(
-                state,
-                "scan.results_ready",
-                vec![arg(last.categories.len())],
-            )
+        if let Some(last) = state.result.borrow().get(toast_mode) {
+            i18n::tr_with(state, "scan.results_ready", vec![arg(last.summaries.len())])
         } else {
             i18n::tr(state, "scan.open_for_details")
         }

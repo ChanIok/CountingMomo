@@ -9,10 +9,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
-use windows::Win32::UI::Controls::{
-    MARGINS, SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION,
-    WTNCA_NODRAWICON,
-};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::core::BOOL;
 
 use crate::ui::theme::Palette;
@@ -101,20 +98,6 @@ pub fn apply(hwnd: HWND, colors: &Palette, transient: bool) -> bool {
     }
 
     if !transient {
-        let hidden = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
-        let options = WTA_OPTIONS {
-            dwFlags: hidden,
-            dwMask: hidden,
-        };
-        let _ = unsafe {
-            SetWindowThemeAttribute(
-                hwnd,
-                WTA_NONCLIENT,
-                &options as *const WTA_OPTIONS as *const c_void,
-                size_of::<WTA_OPTIONS>() as u32,
-            )
-        };
-
         let solid = !enabled && !colors.high_contrast;
         let caption = if solid {
             color_ref(colors.background)

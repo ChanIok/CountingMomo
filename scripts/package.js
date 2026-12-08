@@ -60,6 +60,9 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
   if (!fs.existsSync(path.join(root, "resources/scan/hidden_question.png"))) {
     throw new Error("Question-mark placeholder image not found: resources/scan/hidden_question.png.");
   }
+  if (!fs.existsSync(path.join(root, "resources/scan/catalog.bin"))) {
+    throw new Error("Scan catalog not found: resources/scan/catalog.bin.");
+  }
 
   const dist = path.join(root, "dist");
   const zipName = `CountingMomo-${version}-x64.zip`;
