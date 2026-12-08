@@ -31,6 +31,8 @@ const TAB_CLICK_X: f64 = 130.0;
 const TAB_FIRST_Y: f64 = 199.0;
 const TAB_STEP_Y: f64 = 123.0;
 const MAX_TABS: usize = 7;
+const TAB_MIN_STD: f64 = 14.0;
+const TAB_MIN_HGRAD: f64 = 3.5;
 
 const BACK_BTN_X: f64 = 72.0;
 const BACK_BTN_Y: f64 = 52.0;
@@ -156,6 +158,59 @@ fn park_pointer(ctx: &WorkerContext, ui: &UiTransform) {
     let _ = window::position_pointer(&ctx.control, &target, ui.point(PARK_X, PARK_Y));
 }
 
+/// Sample luma mean, stddev, and horizontal stroke gradient across a sidebar tab slot
+/// on a 2-design-unit grid (scale-invariant across 720p..4K and tall aspect ratios).
+fn tab_slot_stats(bgr: &BgrImage, ui: &UiTransform, cy: f64) -> (f64, f64, f64) {
+    let sw = bgr.width() as i32;
+    let sh = bgr.height() as i32;
+    if sw <= 0 || sh <= 0 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let data = bgr.as_bytes();
+    let stride = bgr.width();
+    let mut sum = 0.0;
+    let mut sq = 0.0;
+    let mut hgrad = 0.0;
+    let mut count = 0usize;
+    let mut hcount = 0usize;
+
+    for iy in 0..25 {
+        let py = (ui.py(cy - 25.0 + iy as f64 * 2.0).round() as i32).clamp(0, sh - 1) as usize;
+        let row = py * stride;
+        let mut prev_l: Option<f64> = None;
+
+        for ix in 0..100 {
+            let px = (ui.px(40.0 + ix as f64 * 2.0).round() as i32).clamp(0, sw - 1) as usize;
+            let o = (row + px) * 3;
+            let l =
+                0.299 * data[o + 2] as f64 + 0.587 * data[o + 1] as f64 + 0.114 * data[o] as f64;
+            sum += l;
+            sq += l * l;
+            count += 1;
+
+            if let Some(prev) = prev_l {
+                hgrad += (l - prev).abs();
+                hcount += 1;
+            }
+            prev_l = Some(l);
+        }
+    }
+
+    if count == 0 || hcount == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let n = count as f64;
+    let mean = sum / n;
+    let std = (sq / n - mean * mean).max(0.0).sqrt();
+    (mean, std, hgrad / hcount as f64)
+}
+
+fn is_tab_present(std: f64, hgrad: f64) -> bool {
+    std > TAB_MIN_STD && hgrad > TAB_MIN_HGRAD
+}
+
 fn count_visible_tabs(bgr: &BgrImage, ui: &UiTransform) -> usize {
     let mut count = 0;
     for k in 0..MAX_TABS {
@@ -163,8 +218,8 @@ fn count_visible_tabs(bgr: &BgrImage, ui: &UiTransform) -> usize {
         if cy + 30.0 > ui.design_h {
             break;
         }
-        let (_, std, _) = region_luma_stats(bgr, ui, 40.0, cy - 25.0, 200.0, 50.0);
-        if std > 8.0 {
+        let (_, std, hgrad) = tab_slot_stats(bgr, ui, cy);
+        if is_tab_present(std, hgrad) {
             count += 1;
         } else {
             break;
@@ -180,8 +235,12 @@ fn selected_tab(bgr: &BgrImage, ui: &UiTransform, tab_count: usize) -> Option<us
     let mut means = Vec::with_capacity(tab_count);
     for k in 0..tab_count {
         let cy = TAB_FIRST_Y + k as f64 * TAB_STEP_Y;
-        let (mean, std, _) = region_luma_stats(bgr, ui, 40.0, cy - 25.0, 200.0, 50.0);
-        means.push(if std > 8.0 { mean } else { 0.0 });
+        let (mean, std, hgrad) = tab_slot_stats(bgr, ui, cy);
+        means.push(if is_tab_present(std, hgrad) {
+            mean
+        } else {
+            0.0
+        });
     }
     let (best_idx, &best_mean) = means.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
     let mut others: Vec<f64> = means
@@ -521,12 +580,92 @@ fn inspect_suit_components(
     if frame1_first_q.is_none() && comp_count <= vis_slots {
         suit_owned.extend(suit.comps.iter().map(|c| c.obfs_id));
     } else if frame1_first_q.is_none() && comp_count > vis_slots {
-        // Scroll the horizontal component strip right via mouse wheel so the last `vis_slots` items align flush to `list_right`.
+        // Scroll the horizontal component strip to its right boundary so the last `vis_slots`
+        // items align flush to `list_right`, scaling notches by extra items and nudging until
+        // the strip stops moving.
         let scroll_pt = ui.point(COMP_SCROLL_X, COMP_SCROLL_Y);
-        let after_move = capture::source_time();
-        window::scroll_with_hover(&ctx.control, &target, scroll_pt, 16, Some(park_pt))?;
-        thread::sleep(Duration::from_millis(240));
-        let frame2 = settled_frame_after(ctx, after_move, 2.5, true)?;
+        let strip_rect = [
+            COMP_LIST_X0,
+            COMP_LIST_Y + 40.0,
+            (ui.design_w - COMP_LIST_RIGHT_MARGIN - COMP_LIST_X0).max(200.0),
+            200.0,
+        ];
+        let initial_notches = (((comp_count - vis_slots) as i32) * 20 + 24).clamp(32, 160);
+        window::scroll_with_hover(
+            &ctx.control,
+            &target,
+            scroll_pt,
+            initial_notches,
+            Some(park_pt),
+        )?;
+        thread::sleep(Duration::from_millis(280));
+        let mut frame2 = settled_frame_after(ctx, capture::source_time(), 1.2, false)?;
+        let mut strip_diff = region_diff_fraction(&frame.bgr, &frame2.bgr, ui, strip_rect, 18);
+        if strip_diff < 0.01 {
+            thread::sleep(Duration::from_millis(260));
+            window::scroll_with_hover(
+                &ctx.control,
+                &target,
+                scroll_pt,
+                initial_notches,
+                Some(park_pt),
+            )?;
+            thread::sleep(Duration::from_millis(280));
+            frame2 = settled_frame_after(ctx, capture::source_time(), 1.2, false)?;
+            strip_diff = region_diff_fraction(&frame.bgr, &frame2.bgr, ui, strip_rect, 18);
+        }
+
+        if strip_diff < 0.01 {
+            ctx.session.trace.issue(
+                format!(
+                    "suit_make suit={}: suit_make_comp_scroll_stalled (diff={strip_diff:.4})",
+                    suit.obfs_id
+                ),
+                Some(&frame2.bgr),
+                Some(&format!("anomaly_suit_make_comp_scroll_{}", suit.obfs_id)),
+            );
+            let comp_items: Vec<CatalogItem> = suit
+                .comps
+                .iter()
+                .map(|c| CatalogItem {
+                    obfs_id: c.obfs_id,
+                    quality: suit.quality,
+                    prop: suit.prop,
+                    icon_idx: c.icon_idx,
+                })
+                .collect();
+            let score_vecs: Vec<Vec<f64>> = frame1_icons
+                .iter()
+                .map(|ic| score_all_items(ic, &comp_items, catalog, SKETCH_ICON_BOUNDS, 0.0))
+                .collect();
+            for (id, _) in resolve_unique_matches(&score_vecs, &comp_items, COMP_MATCH_THRESHOLD)
+                .into_iter()
+                .flatten()
+            {
+                suit_owned.push(id);
+            }
+            return Ok((suit_owned, frame1_first_q));
+        }
+
+        // Confirm the strip has reached the right boundary before inspecting tail slots at `tail_x0`.
+        let mut extra_scrolls = 0usize;
+        for _ in 0..6 {
+            window::scroll_with_hover(&ctx.control, &target, scroll_pt, 40, Some(park_pt))?;
+            thread::sleep(Duration::from_millis(220));
+            let next = settled_frame_after(ctx, capture::source_time(), 1.0, false)?;
+            let more_diff = region_diff_fraction(&frame2.bgr, &next.bgr, ui, strip_rect, 18);
+            frame2 = next;
+            if more_diff < 0.01 {
+                break;
+            }
+            extra_scrolls += 1;
+        }
+        if extra_scrolls > 0 {
+            ctx.session.trace.log(format!(
+                "  suit_make suit={} comps={comp_count} comp_scroll extra_steps={extra_scrolls}",
+                suit.obfs_id
+            ));
+        }
 
         let last_slot = vis_slots - 1;
         let last_sx = tail_x0 + last_slot as f64 * COMP_SLOT_STEP;
@@ -658,7 +797,8 @@ fn open_suit_detail_panel(
         }
         let after_click = capture::source_time();
         window::click_and_park(&ctx.control, &target, pt, Some(park_pt))?;
-        thread::sleep(Duration::from_millis(550));
+        // Component strip ignores pointer and wheel input for `visible_slots * 50ms + 400ms` (~0.70s) after opening.
+        thread::sleep(Duration::from_millis(720));
         let make_frame = settled_frame_after(ctx, after_click, 2.5, true)?;
         if is_suit_detail_panel(&make_frame.bgr, ui, catalog) {
             return Ok(Some(make_frame));
@@ -818,12 +958,30 @@ fn scan_suit_detail_panel(
                 );
                 break;
             }
-            let after_right = capture::source_time();
             window::click_and_park(&ctx.control, &target, right_pt, Some(park_pt))?;
-            // Component icons fade in sequentially over ~0.45-0.65s after switching outfits.
-            thread::sleep(Duration::from_millis(520));
-            if let Some(next) = wait_frame(ctx, after_right, 2.0, true)? {
-                let next_id = match_suit_portrait_filtered(
+            // Component icons fade in and ignore input for ~0.70s after switching outfits.
+            // On tall vertical frames, outfit transitions (especially done->done) alter < 3% of the
+            // full window, so read a fresh settled frame directly and check the portrait ID instead
+            // of waiting on the full-frame GPU change threshold.
+            thread::sleep(Duration::from_millis(720));
+            let mut next = settled_frame_after(ctx, capture::source_time(), 1.2, false)?;
+            let mut next_id = match_suit_portrait_filtered(
+                &next.bgr,
+                ui.px(116.0),
+                ui.py(115.0 + ui.center_dy),
+                ui.px(448.0),
+                ui.py(658.0),
+                catalog,
+                19,
+                Some(&SUIT_LIST_CLASSES),
+            )
+            .filter(|m| m.score >= 0.30)
+            .map(|m| catalog.suits[m.suit_index].obfs_id);
+            if next_id.is_none()
+                && let Some(fresh) = capture_fresh_frame(ctx, 280)?
+            {
+                next = fresh;
+                next_id = match_suit_portrait_filtered(
                     &next.bgr,
                     ui.px(116.0),
                     ui.py(115.0 + ui.center_dy),
@@ -835,13 +993,13 @@ fn scan_suit_detail_panel(
                 )
                 .filter(|m| m.score >= 0.30)
                 .map(|m| catalog.suits[m.suit_index].obfs_id);
-                if next_id != Some(suit.obfs_id) {
-                    advanced = Some(next);
-                    break;
-                }
+            }
+            if next_id.is_some() && next_id != Some(suit.obfs_id) {
+                advanced = Some(next);
+                break;
             }
             ctx.session.trace.log(format!(
-                "suit_make right_btn attempt={attempt} unchanged on suit={}",
+                "suit_make right_btn attempt={attempt} unchanged on suit={} (next_id={next_id:?})",
                 suit.obfs_id
             ));
         }
@@ -1638,7 +1796,8 @@ fn scan_suit_list_tab(
 
     if !pending_ids.is_empty() || unresolved_cards > 0 {
         // Pick an on-monitor outfit card to open the detail view. Incomplete outfits appear at the top
-        // of the list, so scroll back to page 0 if we scrolled down and the first pending outfit lives on page 0.
+        // of the list, so scroll back until `at_top` (up to 3 attempts) if page 0 holds a pending outfit;
+        // falling back to any on-monitor card is also safe because the detail view wraps around.
         let mut entry_click: Option<(f64, f64)> = pending_clicks
             .iter()
             .find(|(pg, dx, dy)| {
@@ -1652,16 +1811,25 @@ fn scan_suit_list_tab(
             && window::is_point_accessible(&target, ui.point(dx, dy))
             && let Ok(scroll_pt) = pick_suit_scroll_point(ctx, ui, view_bottom, &page_hover_pts, 0)
         {
-            let after_up = capture::source_time();
-            if window::position_pointer(&ctx.control, &target, scroll_pt).is_ok() {
+            for _ in 0..3 {
+                if window::position_pointer(&ctx.control, &target, scroll_pt).is_err() {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(60));
                 let _ = window::wheel(&ctx.control, &target, -45);
                 thread::sleep(Duration::from_millis(50));
                 let _ = window::position_pointer(&ctx.control, &target, park_pt);
-                thread::sleep(Duration::from_millis(220));
-                if let Ok(Some(top_frame)) = wait_frame(ctx, after_up, 1.5, true) {
+                let after_up = capture::source_time();
+                thread::sleep(Duration::from_millis(180));
+                if let Ok(Some(top_frame)) = wait_frame(ctx, after_up, 1.2, false) {
+                    let top_sb = detect_scrollbar(&top_frame.bgr, ui, sb_x, sb_top, sb_bot);
                     prev_frame = top_frame;
-                    entry_click = Some((dx, dy));
+                    if !top_sb.present || top_sb.at_top {
+                        entry_click = Some((dx, dy));
+                        break;
+                    }
+                } else {
+                    break;
                 }
             }
         }
@@ -2673,8 +2841,18 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
         .ok_or_else(|| runtime::fail(&ctrl, error("error.scan.sample_timeout")))?;
 
     let tab_count = count_visible_tabs(&initial.bgr, &ui);
+    let slot_summary = (0..MAX_TABS.min(tab_count + 1))
+        .filter_map(|k| {
+            let cy = TAB_FIRST_Y + k as f64 * TAB_STEP_Y;
+            (cy + 30.0 <= ui.design_h).then(|| {
+                let (_, std, hgrad) = tab_slot_stats(&initial.bgr, &ui, cy);
+                format!("{k}:{std:.1}/{hgrad:.2}")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     ctx.session.trace.log(format!(
-        "sketches visible tabs={tab_count} initial_sel={:?}",
+        "sketches visible tabs={tab_count} initial_sel={:?} slots=[{slot_summary}]",
         selected_tab(&initial.bgr, &ui, tab_count)
     ));
     if tab_count < 4 {
@@ -2690,6 +2868,11 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     let mut current_frame = initial;
     let mut scanned_tabs = 0usize;
 
+    let dress_vis_rows = ((ui.design_h - DRESS_TOP_Y) / DRESS_ROW_STEP)
+        .ceil()
+        .clamp(2.0, 22.0) as u64;
+    let tab_anim_ms = (DRESS_COLS as u64 + dress_vis_rows - 1) * 50 + 260;
+
     for (step, tab_idx) in (1..tab_count).enumerate() {
         runtime::must(&ctrl, window::check(&ctrl, &target, true))?;
         ctx.session.progress.stage = Stage::SwitchingCategory;
@@ -2697,7 +2880,8 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
         publish_progress(ctx);
 
         let sel_before = selected_tab(&current_frame.bgr, &ui, tab_count);
-        if sel_before != Some(tab_idx) {
+        let mut switched = sel_before == Some(tab_idx);
+        if !switched {
             let prev_bgr = current_frame.bgr.clone();
             let base_y = TAB_FIRST_Y + tab_idx as f64 * TAB_STEP_Y;
             let park_pt = ui.point(PARK_X, PARK_Y);
@@ -2709,8 +2893,8 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
                     &ctrl,
                     window::click_and_park(&ctrl, &target, tab_pt, Some(park_pt)),
                 )?;
-                // Outfit and item grids stagger card fade-ins over ~0.4-0.5s after switching tabs.
-                thread::sleep(Duration::from_millis(550));
+                // Item grids stagger entry fade-ins by (cols + vis_rows - 1) * 50ms.
+                thread::sleep(Duration::from_millis(tab_anim_ms));
                 let settled = settled_frame_after(ctx, after_tab, 2.5, true);
                 current_frame = runtime::must(&ctrl, settled)?;
 
@@ -2723,6 +2907,7 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
                     24,
                 );
                 if sel_after == Some(tab_idx) || panel_diff >= 0.05 {
+                    switched = true;
                     break;
                 }
                 ctx.session.trace.log(format!(
@@ -2738,6 +2923,11 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
                     );
                 }
             }
+        }
+        if !switched {
+            ctx.session.progress.completed_categories = (step + 1) as i32;
+            publish_progress(ctx);
+            continue;
         }
 
         let sel_now = selected_tab(&current_frame.bgr, &ui, tab_count);
@@ -2845,4 +3035,107 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     ctx.session.export = ExportData::Sketches(owned_sketches.into_iter().collect());
     runtime::publish(ctx);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paint_rect(
+        buf: &mut [u8],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        bgr: [u8; 3],
+    ) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let o = (y * width + x) * 3;
+                buf[o..o + 3].copy_from_slice(&bgr);
+            }
+        }
+    }
+
+    /// Draw synthetic text strokes in a tab slot (`x = 76..196` in design coords).
+    fn paint_tab_label(buf: &mut [u8], width: usize, ui: &UiTransform, k: usize, selected: bool) {
+        let cy = TAB_FIRST_Y + k as f64 * TAB_STEP_Y;
+        let bg = if selected {
+            [175, 195, 205]
+        } else {
+            [128, 132, 138]
+        };
+        let fg = if selected {
+            [52, 58, 64]
+        } else {
+            [244, 246, 248]
+        };
+
+        let rx0 = ui.px(40.0).round() as usize;
+        let rx1 = ui.px(240.0).round() as usize;
+        let ry0 = ui.py(cy - 25.0).round() as usize;
+        let ry1 = ui.py(cy + 25.0).round() as usize;
+        paint_rect(buf, width, rx0, ry0, rx1, ry1, bg);
+
+        for glyph in 0..4 {
+            let gx = 78.0 + glyph as f64 * 28.0;
+            for bar in [0.0, 8.0, 16.0] {
+                let sx0 = ui.px(gx + bar).round() as usize;
+                let sx1 = ui.px(gx + bar + 4.0).round().max((sx0 + 1) as f64) as usize;
+                let sy0 = ui.py(cy - 14.0).round() as usize;
+                let sy1 = ui.py(cy + 14.0).round() as usize;
+                paint_rect(buf, width, sx0, sy0, sx1, sy1, fg);
+            }
+        }
+    }
+
+    #[test]
+    fn count_visible_tabs_ignores_smooth_backdrop_below_five_tabs() {
+        let (w, h) = (960usize, 2720usize);
+        let ui = UiTransform::new(w as i32, h as i32);
+        let mut buf = vec![130u8; w * h * 3];
+
+        // Smooth translucent gradient below tab 4 with high variance but low horizontal stroke gradient.
+        let empty_cy = TAB_FIRST_Y + 5.0 * TAB_STEP_Y;
+        let y0 = ui.py(empty_cy - 30.0).round() as usize;
+        let y1 = ui.py(empty_cy + 30.0).round() as usize;
+        for y in y0..y1 {
+            let t = (y - y0) as f64 / (y1 - y0).max(1) as f64;
+            let v = (105.0 + 48.0 * t).round() as u8;
+            for x in 0..ui.px(260.0).round() as usize {
+                let o = (y * w + x) * 3;
+                buf[o..o + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+
+        for k in 0..5 {
+            paint_tab_label(&mut buf, w, &ui, k, k == 0);
+        }
+
+        let bgr = BgrImage::from_raw(w, h, buf);
+        let (_, empty_std, empty_hgrad) = tab_slot_stats(&bgr, &ui, empty_cy);
+        assert!(empty_std > 10.0, "expected noisy backdrop std={empty_std}");
+        assert!(
+            empty_hgrad < 1.0,
+            "expected smooth backdrop hgrad={empty_hgrad}"
+        );
+        assert_eq!(count_visible_tabs(&bgr, &ui), 5);
+        assert_eq!(selected_tab(&bgr, &ui, 5), Some(0));
+    }
+
+    #[test]
+    fn count_visible_tabs_detects_full_seven_tabs() {
+        let (w, h) = (1920usize, 1080usize);
+        let ui = UiTransform::new(w as i32, h as i32);
+        let mut buf = vec![130u8; w * h * 3];
+
+        for k in 0..7 {
+            paint_tab_label(&mut buf, w, &ui, k, k == 4);
+        }
+
+        let bgr = BgrImage::from_raw(w, h, buf);
+        assert_eq!(count_visible_tabs(&bgr, &ui), 7);
+        assert_eq!(selected_tab(&bgr, &ui, 7), Some(4));
+    }
 }

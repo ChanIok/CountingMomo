@@ -14,14 +14,14 @@ use crate::features::window;
 
 const FRAME_TIMEOUT: f64 = 8.0;
 const STABLE_SECONDS: f64 = 0.25;
-const CATALOG_VERTICAL_WIDTH: i32 = 1280;
-const CATALOG_VERTICAL_HEIGHT: i32 = 2560;
+const CATALOG_VERTICAL_WIDTH: i32 = 960;
+const CATALOG_VERTICAL_HEIGHT: i32 = 3840;
 
 fn sketches_vertical_height() -> i32 {
-    // Keep the vertically centered next-outfit arrow on-monitor while maximizing list height:
-    // 1440p/4K -> 2560px (full tall window); 1080p -> 2040px.
+    // Keep the vertically centered next-outfit arrow inside the primary monitor while maximizing
+    // list height: 4K -> 3840px (1:4), 1440p -> 2720px, 1080p -> 2000px.
     let mon_h = window::primary_monitor_height();
-    let max_h = (mon_h * 2 - 120).clamp(720, CATALOG_VERTICAL_HEIGHT);
+    let max_h = (mon_h * 2 - 160).clamp(720, CATALOG_VERTICAL_HEIGHT);
     max_h & !1
 }
 

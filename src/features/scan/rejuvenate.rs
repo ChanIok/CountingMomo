@@ -10,7 +10,7 @@ use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::catalog::{
     self, CatalogItem, GridPhaseKind, IconBounds, ScanCatalog, UiTransform, classify_rejuv_level,
     detect_rejuv_prop, detect_rejuv_quality, detect_scrollbar, downsample_bgr_to_rgb,
-    has_rejuv_card, measure_vertical_shift, refine_grid_phase, region_diff_fraction,
+    has_rejuv_card, match_items, measure_vertical_shift, refine_grid_phase, region_diff_fraction,
     rejuv_category_key, resolve_unique_matches_with_margins, score_all_items,
 };
 use crate::features::scan::progress::publish_progress;
@@ -34,7 +34,11 @@ const SIDEBAR_SLOT_X1: f64 = 182.0;
 const SIDEBAR_SLOT_Y0: f64 = 215.0;
 const SIDEBAR_SLOT_H: f64 = 105.0;
 const SIDEBAR_SLOT_STEP: f64 = 112.0;
-const TOP_SIDEBAR_SLOTS: usize = 8;
+const MAX_SIDEBAR_SLOTS: usize = 24;
+// Left sidebar is top-anchored (~9 major + 5 expanded accessory sub-slots, y=180..1800) regardless of tall viewport height.
+const SIDEBAR_DIFF_MAX_H: f64 = 1620.0;
+const SWITCH_SB_DIFF_MIN: f64 = 0.012;
+const SWITCH_GRID_DIFF_MIN: f64 = 0.04;
 
 const PARK_X: f64 = 600.0;
 const PARK_Y: f64 = 40.0;
@@ -114,8 +118,9 @@ fn capture_fresh_frame(ctx: &mut WorkerContext, delay_ms: u64) -> Result<Option<
     wait_frame(ctx, capture::source_time(), 1.2, false)
 }
 
-/// Detect which visible sidebar slot (`0..TOP_SIDEBAR_SLOTS`) is highlighted in warm gold.
-/// Note: the sidebar scrolls to keep lower categories centered, so slot index is visual position, not global category.
+/// Detect which visible sidebar slot (`0..MAX_SIDEBAR_SLOTS`) is highlighted in warm gold.
+/// Note: on shorter viewports the sidebar scrolls to keep lower categories centered, so slot index
+/// is visual position rather than global category.
 fn detect_selected_sidebar_slot(bgr: &BgrImage, ui: &UiTransform) -> Option<usize> {
     let max_y = ui.design_h - 62.0;
     let x0 = ui.px(SIDEBAR_SLOT_X0).round().max(0.0) as usize;
@@ -124,8 +129,8 @@ fn detect_selected_sidebar_slot(bgr: &BgrImage, ui: &UiTransform) -> Option<usiz
         return None;
     }
 
-    let mut stats: Vec<(usize, f64, f64)> = Vec::with_capacity(TOP_SIDEBAR_SLOTS);
-    for slot in 0..TOP_SIDEBAR_SLOTS {
+    let mut stats: Vec<(usize, f64, f64)> = Vec::with_capacity(MAX_SIDEBAR_SLOTS);
+    for slot in 0..MAX_SIDEBAR_SLOTS {
         let dy0 = SIDEBAR_SLOT_Y0 + slot as f64 * SIDEBAR_SLOT_STEP;
         let dy1 = dy0 + SIDEBAR_SLOT_H;
         if dy1 > max_y {
@@ -189,7 +194,9 @@ fn click_sidebar_slot(ctx: &WorkerContext, ui: &UiTransform, slot: usize) -> Res
 }
 
 fn sidebar_and_grid_diff(a: &BgrImage, b: &BgrImage, ui: &UiTransform) -> (f64, f64) {
-    let sb = region_diff_fraction(a, b, ui, [60.0, 180.0, 140.0, ui.design_h - 240.0], 36);
+    let sb_h = (ui.design_h - 240.0).clamp(1.0, SIDEBAR_DIFF_MAX_H);
+    let sb = region_diff_fraction(a, b, ui, [76.0, 180.0, 108.0, sb_h], 36);
+    let grid_h = (ui.design_h - GRID_TOP_Y).clamp(1.0, ROW_STEP * 2.0);
     let grid = region_diff_fraction(
         a,
         b,
@@ -198,7 +205,7 @@ fn sidebar_and_grid_diff(a: &BgrImage, b: &BgrImage, ui: &UiTransform) -> (f64, 
             GRID_X0,
             GRID_TOP_Y,
             ui.design_w - GRID_X0 - GRID_RIGHT_MARGIN,
-            ui.design_h - GRID_TOP_Y,
+            grid_h,
         ],
         42,
     );
@@ -1287,6 +1294,79 @@ fn scan_category(
     Ok((out, prev_frame.bgr))
 }
 
+/// Cross-check row 0 icons against `cat_idx` vs adjacent categories (`cat_idx ± 1`) to detect
+/// dropped or double-fired `S` keypresses before scanning the wrong category.
+fn probe_category_desync(
+    bgr: &BgrImage,
+    ui: &UiTransform,
+    catalog: &ScanCatalog,
+    cat_idx: usize,
+    cols: usize,
+) -> Option<(usize, f64, f64)> {
+    let mut caps = Vec::with_capacity(cols.min(6));
+    for col in 0..cols.min(6) {
+        let cx = GRID_X0 + col as f64 * COL_STEP;
+        let (present, _) = has_rejuv_card(bgr, ui, cx, GRID_TOP_Y);
+        if !present {
+            break;
+        }
+        caps.push(downsample_bgr_to_rgb(
+            bgr,
+            ui.px(cx + ICON_DX),
+            ui.py(GRID_TOP_Y + ICON_DY),
+            ui.px(ICON_SZ),
+            ui.py(ICON_SZ),
+            catalog.icon_sz,
+            catalog.icon_sz,
+        ));
+    }
+    if caps.is_empty() {
+        return None;
+    }
+
+    let avg_score = |idx: usize| -> f64 {
+        let items = &catalog.rejuv_categories[idx].items;
+        if items.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = caps
+            .iter()
+            .filter_map(|cap| match_items(cap, items, catalog, REJUV_ICON_BOUNDS, 0.008))
+            .map(|m| m.score)
+            .sum();
+        sum / caps.len() as f64
+    };
+
+    let cur_avg = avg_score(cat_idx);
+    if cur_avg >= 0.65 {
+        return None;
+    }
+    let mut best_adj: Option<(usize, f64)> = None;
+    for adj in [
+        cat_idx.checked_sub(1),
+        (cat_idx + 1 < catalog.rejuv_categories.len()).then_some(cat_idx + 1),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let score = avg_score(adj);
+        if best_adj.is_none_or(|(_, prev)| score > prev) {
+            best_adj = Some((adj, score));
+        }
+    }
+    let (adj_idx, adj_avg) = best_adj?;
+    let (min_adj, min_gap) = if caps.len() == 1 {
+        (0.78, 0.30)
+    } else {
+        (0.65, 0.20)
+    };
+    if adj_avg >= min_adj && adj_avg >= cur_avg + min_gap {
+        Some((adj_idx, cur_avg, adj_avg))
+    } else {
+        None
+    }
+}
+
 pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     let ctrl = ctx.control.clone();
     ctx.session.trace.reset(ctx.request.debug_diagnostics);
@@ -1301,14 +1381,12 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     let cols = ((ui.design_w - GRID_X0 - GRID_RIGHT_MARGIN) / COL_STEP)
         .floor()
         .max(1.0) as u64;
-    let vis_rows = ((ui.design_h - GRID_TOP_Y) / ROW_STEP)
+    let max_vis_rows = ((ui.design_h - GRID_TOP_Y) / ROW_STEP)
         .ceil()
-        .clamp(2.0, 12.0) as u64;
-    // Card grids stagger their entry fade-in (~70ms per card step) and ignore wheel input until finished.
-    let entry_anim_ms = (cols + vis_rows - 1) * 70 + 220;
+        .clamp(2.0, 24.0) as u64;
 
     ctx.session.trace.log(format!(
-        "rejuvenate start: target={}x{} scale={:.4} design={:.1}x{:.1} cols={cols} vis_rows={vis_rows} entry_anim_ms={entry_anim_ms} debug={}",
+        "rejuvenate start: target={}x{} scale={:.4} design={:.1}x{:.1} cols={cols} max_vis_rows={max_vis_rows} debug={}",
         target.width,
         target.height,
         ui.scale,
@@ -1355,6 +1433,13 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     for cat_idx in 0..catalog.rejuv_categories.len() {
         let minor = catalog.rejuv_categories[cat_idx].minor;
         let key = rejuv_category_key(minor);
+        // Card grids stagger entry fade-ins by `(cols + displayed_rows - 1) * 70ms` and ignore input until finished.
+        let cat_rows = catalog.rejuv_categories[cat_idx]
+            .items
+            .len()
+            .div_ceil(cols as usize)
+            .clamp(1, max_vis_rows as usize) as u64;
+        let entry_anim_ms = (cols + cat_rows - 1) * 70 + 240;
 
         ctx.session.progress.category = key.to_string();
         ctx.session.progress.category_count = 0;
@@ -1367,7 +1452,7 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
         let mut frame = runtime::must(&ctrl, settled_frame_after(ctx, after_anim, 2.0, false))?;
         let (mut sb_diff, mut grid_diff) = sidebar_and_grid_diff(&prev_cat_bgr, &frame.bgr, &ui);
 
-        if sb_diff < 0.015 && grid_diff < 0.04 {
+        if sb_diff < SWITCH_SB_DIFF_MIN && grid_diff < SWITCH_GRID_DIFF_MIN {
             ctx.session.trace.log(format!(
                 "{key} (cat {cat_idx}) S switch unchanged (sb={sb_diff:.4} grid={grid_diff:.4}), retrying S"
             ));
@@ -1377,7 +1462,7 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
             frame = runtime::must(&ctrl, settled_frame_after(ctx, after_retry, 2.0, false))?;
             (sb_diff, grid_diff) = sidebar_and_grid_diff(&prev_cat_bgr, &frame.bgr, &ui);
 
-            if sb_diff < 0.015 && grid_diff < 0.04 && cat_idx == 0 {
+            if sb_diff < SWITCH_SB_DIFF_MIN && grid_diff < SWITCH_GRID_DIFF_MIN && cat_idx == 0 {
                 runtime::must(&ctrl, click_sidebar_slot(ctx, &ui, 1))?;
                 thread::sleep(Duration::from_millis(entry_anim_ms));
                 let after_click = capture::source_time();
@@ -1385,13 +1470,39 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
                 (sb_diff, grid_diff) = sidebar_and_grid_diff(&prev_cat_bgr, &frame.bgr, &ui);
             }
 
-            if sb_diff < 0.015 && grid_diff < 0.04 {
+            if sb_diff < SWITCH_SB_DIFF_MIN && grid_diff < SWITCH_GRID_DIFF_MIN {
                 ctx.session.trace.issue(
                     format!(
                         "{key}: category_switch_no_change (sb={sb_diff:.4} grid={grid_diff:.4})"
                     ),
                     Some(&frame.bgr),
                     Some(&format!("anomaly_{key}_switch")),
+                );
+            }
+        }
+
+        if let Some((adj_idx, cur_avg, adj_avg)) =
+            probe_category_desync(&frame.bgr, &ui, &catalog, cat_idx, cols as usize)
+        {
+            let adj_key = rejuv_category_key(catalog.rejuv_categories[adj_idx].minor);
+            ctx.session.trace.log(format!(
+                "{key} (cat {cat_idx}) category_desync detected: cur={cur_avg:.3} vs {adj_key}({adj_avg:.3}), nudging"
+            ));
+            let nudge_key = if adj_idx < cat_idx { VK_S } else { VK_W };
+            runtime::must(&ctrl, window::press_key(&ctrl, &target, nudge_key))?;
+            thread::sleep(Duration::from_millis(entry_anim_ms));
+            let after_nudge = capture::source_time();
+            frame = runtime::must(&ctrl, settled_frame_after(ctx, after_nudge, 2.0, false))?;
+            if let Some((still_idx, still_cur, still_adj)) =
+                probe_category_desync(&frame.bgr, &ui, &catalog, cat_idx, cols as usize)
+            {
+                let still_key = rejuv_category_key(catalog.rejuv_categories[still_idx].minor);
+                ctx.session.trace.issue(
+                    format!(
+                        "{key}: category_desync_persisted (cur={still_cur:.3} vs {still_key}={still_adj:.3})"
+                    ),
+                    Some(&frame.bgr),
+                    Some(&format!("anomaly_{key}_desync")),
                 );
             }
         }
@@ -1454,4 +1565,76 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     ctx.session.export = ExportData::Levels(levels);
     runtime::publish(ctx);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paint_rect(
+        buf: &mut [u8],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        bgr: [u8; 3],
+    ) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let o = (y * width + x) * 3;
+                buf[o..o + 3].copy_from_slice(&bgr);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_and_grid_diff_detects_empty_subcat_switch_on_tall_viewport() {
+        let (w, h) = (960usize, 3840usize);
+        let ui = UiTransform::new(w as i32, h as i32);
+        let a_buf = vec![110u8; w * h * 3];
+        let mut b_buf = a_buf.clone();
+
+        // Simulate 5 expanded accessory sub-icons (~44x44d each) scrolling inside y=1240..1700 on two empty categories.
+        for sub in 0..5 {
+            let cy = 1265.0 + sub as f64 * 96.0;
+            let x0 = ui.px(108.0).round() as usize;
+            let x1 = ui.px(152.0).round() as usize;
+            let y0 = ui.py(cy - 22.0).round() as usize;
+            let y1 = ui.py(cy + 22.0).round() as usize;
+            paint_rect(&mut b_buf, w, x0, y0, x1, y1, [245, 245, 245]);
+        }
+
+        let a = BgrImage::from_raw(w, h, a_buf);
+        let b = BgrImage::from_raw(w, h, b_buf);
+
+        let (same_sb, same_grid) = sidebar_and_grid_diff(&a, &a, &ui);
+        assert_eq!(same_sb, 0.0);
+        assert_eq!(same_grid, 0.0);
+
+        let (sb_diff, grid_diff) = sidebar_and_grid_diff(&a, &b, &ui);
+        assert!(
+            sb_diff >= SWITCH_SB_DIFF_MIN,
+            "expected empty subcat switch sb_diff={sb_diff:.4} >= {SWITCH_SB_DIFF_MIN}"
+        );
+        assert_eq!(grid_diff, 0.0);
+
+        // A single row-0 card appearing on a tall viewport must also clear the grid diff threshold.
+        let mut c_buf = a.as_bytes().to_vec();
+        paint_rect(
+            &mut c_buf,
+            w,
+            ui.px(GRID_X0).round() as usize,
+            ui.py(GRID_TOP_Y).round() as usize,
+            ui.px(GRID_X0 + 250.0).round() as usize,
+            ui.py(GRID_TOP_Y + 340.0).round() as usize,
+            [230, 210, 180],
+        );
+        let c = BgrImage::from_raw(w, h, c_buf);
+        let (_, one_card_grid) = sidebar_and_grid_diff(&a, &c, &ui);
+        assert!(
+            one_card_grid >= SWITCH_GRID_DIFF_MIN,
+            "expected single-card grid_diff={one_card_grid:.4} >= {SWITCH_GRID_DIFF_MIN}"
+        );
+    }
 }
