@@ -8,7 +8,7 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game **Co
 
 - **Fully Automated**: Automatically switches categories and scrolls pages across Compendium, Sketches, and Glow Up modes.
 
-- **Vision-Based**: Pure screen capture and visual detection - no reading game memory; supports selecting a custom target window.
+- **Vision-Based**: Pure screen capture and visual detection - no reading game memory.
 
 - **Lightweight & Native**: Built entirely in Rust with GPU-accelerated frame capture and zero external CV dependencies.
 
@@ -20,10 +20,10 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game **Co
    - **Compendium**: Pear-Pal → Compendium → Search
    - **Sketches**: Pear-Pal → Sketches (Miracle and Legendary Outfits are not supported; enter them manually)
    - **Glow Up**: Pear-Pal → Glow Up (with no filters enabled)
-2. Launch CountingMomo, choose the matching mode, and click **Start scan** (default stop key: **F10**). Use **Window** in the header if you want to target a custom window such as a remote stream.
+2. Launch CountingMomo, choose the matching mode, and click **Start scan** (default stop key: **F10**).
 3. Once scanning completes, click **Copy result** or **Save JSON** (can be pasted or imported directly into [NUAN5.PRO](https://nuan5.pro/data)).
 
-> Sketches and Glow Up modes use the icon catalog at `resources/scan/catalog.bin` (bundled in releases; for local builds or manual updates, download [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) to `resources/scan/catalog.bin` or `data/catalog.bin`).
+> Sketches and Glow Up modes use the icon catalog at `data/catalog.bin` (bundled in releases; for local builds or manual updates, download [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) to `data/catalog.bin`).
 
 ## Output Format
 

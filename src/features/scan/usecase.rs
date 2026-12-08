@@ -37,19 +37,7 @@ pub fn start(state: &AppState) {
         }
     };
 
-    let selected = state.window.borrow().selected.clone();
-    let custom_window = selected.is_some();
-    let game = match selected {
-        Some(info) => {
-            if window::is_valid_selection(&info) {
-                Ok(info.hwnd)
-            } else {
-                Err(error("error.window.selected_unavailable"))
-            }
-        }
-        None => window::find(None, window::GAME_EXECUTABLE),
-    };
-    let game = match game {
+    let game = match window::find(None, window::GAME_EXECUTABLE) {
         Ok(hwnd) => hwnd,
         Err(err) => {
             {
@@ -68,7 +56,6 @@ pub fn start(state: &AppState) {
     let mode = state.scan.borrow().mode;
     let request = Request {
         mode,
-        custom_window,
         hwnd: game,
         diagnostic_root: root.join("data/diagnostics"),
         debug_diagnostics: state.settings.borrow().values.debug_diagnostics,

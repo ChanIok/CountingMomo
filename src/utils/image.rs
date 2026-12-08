@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
     IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
@@ -13,15 +13,15 @@ use crate::core::{Error, arg, error, error_with};
 use crate::utils::string::{path_utf8, to_wide_os};
 use crate::vision::BgrImage;
 
-pub fn load(path: &Path) -> Result<BgrImage, Error> {
-    let wide = to_wide_os(path.as_os_str());
+pub fn load_memory(bytes: &[u8], name: &str) -> Result<BgrImage, Error> {
     let loaded: WinResult<BgrImage> = (|| unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let decoder = factory.CreateDecoderFromFilename(
-            PCWSTR(wide.as_ptr()),
-            None,
-            GENERIC_READ,
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream,
+            std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
@@ -56,10 +56,7 @@ pub fn load(path: &Path) -> Result<BgrImage, Error> {
     loaded.map_err(|err| {
         error_with(
             "error.image.read_failed",
-            vec![
-                arg(format!("{:08x}", err.code().0 as u32)),
-                arg(path_utf8(path)),
-            ],
+            vec![arg(format!("{:08x}", err.code().0 as u32)), arg(name)],
         )
     })
 }

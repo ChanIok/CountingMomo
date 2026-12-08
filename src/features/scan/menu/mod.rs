@@ -1,7 +1,6 @@
 pub mod constants;
 pub mod vision;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,13 +19,29 @@ use crate::features::scan::menu::vision::{
 use crate::features::scan::runtime::{self, ScanInterrupt};
 use crate::features::scan::state::WorkerContext;
 use crate::features::window;
-use crate::utils::{file, image, timer};
+use crate::utils::{image, timer};
 use crate::vision::{BgrImage, FloatImage, Point};
 
 #[derive(Debug, Clone, Copy)]
 pub struct IconDefinition {
     pub id: &'static str,
     pub size: i32,
+    pub png: &'static [u8],
+}
+
+macro_rules! icon_def {
+    ($id:literal, $size:expr) => {
+        IconDefinition {
+            id: $id,
+            size: $size,
+            png: include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/resources/categories/",
+                $id,
+                ".png"
+            )),
+        }
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,124 +125,40 @@ const INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 const CHILD_TARGET_TOP_OFFSET: i32 = 53;
 
 static CLOTHING_CATEGORIES: [IconDefinition; 7] = [
-    IconDefinition {
-        id: "hair",
-        size: 37,
-    },
-    IconDefinition {
-        id: "dresses",
-        size: 37,
-    },
-    IconDefinition {
-        id: "outerwear",
-        size: 37,
-    },
-    IconDefinition {
-        id: "tops",
-        size: 37,
-    },
-    IconDefinition {
-        id: "bottoms",
-        size: 37,
-    },
-    IconDefinition {
-        id: "socks",
-        size: 37,
-    },
-    IconDefinition {
-        id: "shoes",
-        size: 37,
-    },
+    icon_def!("hair", 37),
+    icon_def!("dresses", 37),
+    icon_def!("outerwear", 37),
+    icon_def!("tops", 37),
+    icon_def!("bottoms", 37),
+    icon_def!("socks", 37),
+    icon_def!("shoes", 37),
 ];
 
 static ACCESSORIES_CATEGORIES: [IconDefinition; 16] = [
-    IconDefinition {
-        id: "hair_accessories",
-        size: 29,
-    },
-    IconDefinition {
-        id: "headwear",
-        size: 29,
-    },
-    IconDefinition {
-        id: "earrings",
-        size: 29,
-    },
-    IconDefinition {
-        id: "neckwear",
-        size: 29,
-    },
-    IconDefinition {
-        id: "bracelets",
-        size: 29,
-    },
-    IconDefinition {
-        id: "chokers",
-        size: 29,
-    },
-    IconDefinition {
-        id: "gloves",
-        size: 32,
-    },
-    IconDefinition {
-        id: "face_decorations",
-        size: 29,
-    },
-    IconDefinition {
-        id: "chest_accessories",
-        size: 29,
-    },
-    IconDefinition {
-        id: "pendants",
-        size: 29,
-    },
-    IconDefinition {
-        id: "backpieces",
-        size: 29,
-    },
-    IconDefinition {
-        id: "rings",
-        size: 29,
-    },
-    IconDefinition {
-        id: "arm_decorations",
-        size: 29,
-    },
-    IconDefinition {
-        id: "handhelds",
-        size: 29,
-    },
-    IconDefinition {
-        id: "body_paint",
-        size: 29,
-    },
-    IconDefinition {
-        id: "shapeshifting_accessories",
-        size: 32,
-    },
+    icon_def!("hair_accessories", 29),
+    icon_def!("headwear", 29),
+    icon_def!("earrings", 29),
+    icon_def!("neckwear", 29),
+    icon_def!("bracelets", 29),
+    icon_def!("chokers", 29),
+    icon_def!("gloves", 32),
+    icon_def!("face_decorations", 29),
+    icon_def!("chest_accessories", 29),
+    icon_def!("pendants", 29),
+    icon_def!("backpieces", 29),
+    icon_def!("rings", 29),
+    icon_def!("arm_decorations", 29),
+    icon_def!("handhelds", 29),
+    icon_def!("body_paint", 29),
+    icon_def!("shapeshifting_accessories", 32),
 ];
 
 static MAKEUP_CATEGORIES: [IconDefinition; 5] = [
-    IconDefinition {
-        id: "base_makeup",
-        size: 29,
-    },
-    IconDefinition {
-        id: "eyebrows",
-        size: 29,
-    },
-    IconDefinition {
-        id: "eyelashes",
-        size: 29,
-    },
-    IconDefinition {
-        id: "contact_lenses",
-        size: 29,
-    },
-    IconDefinition {
-        id: "lips",
-        size: 29,
-    },
+    icon_def!("base_makeup", 29),
+    icon_def!("eyebrows", 29),
+    icon_def!("eyelashes", 29),
+    icon_def!("contact_lenses", 29),
+    icon_def!("lips", 29),
 ];
 
 static GROUPS: [GroupDefinition; 3] = [
@@ -244,10 +175,7 @@ static GROUPS: [GroupDefinition; 3] = [
         expanded_parent_y: 148,
         viewport_bottom_offset: 0,
         bottom_fade_inset: 0,
-        entry: Some(IconDefinition {
-            id: "accessories",
-            size: 37,
-        }),
+        entry: Some(icon_def!("accessories", 37)),
         categories: &ACCESSORIES_CATEGORIES,
     },
     GroupDefinition {
@@ -255,10 +183,7 @@ static GROUPS: [GroupDefinition; 3] = [
         expanded_parent_y: 204,
         viewport_bottom_offset: 279,
         bottom_fade_inset: 45,
-        entry: Some(IconDefinition {
-            id: "makeup",
-            size: 37,
-        }),
+        entry: Some(icon_def!("makeup", 37)),
         categories: &MAKEUP_CATEGORIES,
     },
 ];
@@ -743,9 +668,9 @@ fn seek(
     ))
 }
 
-fn load_catalog(directory: &Path) -> Result<Catalog, Error> {
+fn load_catalog() -> Result<Catalog, Error> {
     let make_icon = |definition: &'static IconDefinition| -> Result<Icon, Error> {
-        let pixels = image::load(&directory.join(format!("{}.png", definition.id)))?;
+        let pixels = image::load_memory(definition.png, &format!("{}.png", definition.id))?;
         if pixels.width() as i32 != definition.size || pixels.height() as i32 != definition.size {
             return Err(error_with(
                 "error.navigation.invalid_icon_geometry",
@@ -782,11 +707,7 @@ fn load_catalog(directory: &Path) -> Result<Catalog, Error> {
 }
 
 pub fn prepare(ctx: &mut WorkerContext, frame_timeout: f64) -> Result<(), ScanInterrupt> {
-    let root = runtime::must(&ctx.control, file::executable_directory())?;
-    let catalog = runtime::must(
-        &ctx.control,
-        load_catalog(&root.join("resources/categories")),
-    )?;
+    let catalog = runtime::must(&ctx.control, load_catalog())?;
     ctx.session.menu.catalog = Arc::new(catalog);
     ctx.session.menu.frame_timeout = frame_timeout;
     Ok(())
@@ -961,7 +882,6 @@ pub fn visit(ctx: &mut WorkerContext, group: &Group, icon: &Icon) -> Result<(), 
 mod tests {
     use super::*;
     use crate::core::i18n;
-    use std::path::PathBuf;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     #[test]
@@ -985,14 +905,13 @@ mod tests {
     #[test]
     fn load_real_category_icons_and_locate_match() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let cat_dir = manifest_dir.join("resources/categories");
-        let catalog = load_catalog(&cat_dir).expect("failed to load real category icons");
+        let catalog = load_catalog().expect("failed to load embedded category icons");
         let total_categories: usize = catalog.groups.iter().map(|g| g.categories.len()).sum();
         assert_eq!(total_categories, 28);
 
         // Place hair.png inside a synthetic 960x500 BGR canvas matching its corner background color.
-        let hair_bgr = image::load(&cat_dir.join("hair.png")).expect("failed to load hair.png");
+        let hair_bgr = image::load_memory(CLOTHING_CATEGORIES[0].png, "hair.png")
+            .expect("failed to load hair.png");
         let bg = &hair_bgr.as_bytes()[0..3];
         let mut canvas = Vec::with_capacity(960 * 500 * 3);
         for _ in 0..(960 * 500) {

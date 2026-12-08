@@ -8,7 +8,7 @@
 
 - **全自动**：自动切换分类并逐页滚动扫描，支持图鉴、设计图、服装焕新三种模式
 
-- **纯视觉识别**：纯屏幕捕获与视觉检测，不读写游戏内存；支持自定义选择目标窗口
+- **纯视觉识别**：纯屏幕捕获与视觉检测，不读写游戏内存
 
 - **轻量原生**：纯 Rust 构建，GPU 加速画面捕获，无外部 CV 依赖，打包体积小巧
 
@@ -20,10 +20,10 @@
    - **图鉴**：美鸭梨 → 博物图鉴 → 检索
    - **设计图**：美鸭梨 → 设计图（不支持奇迹套装与传说套装，需手动录入）
    - **服装焕新**：美鸭梨 → 服装焕新（无需筛选）
-2. 打开程序，选择对应模式并点击 **开始扫描**（默认按 **F10** 停止）；如需扫描串流等自定义窗口，可点击顶栏 **选择窗口**。
+2. 打开程序，选择对应模式并点击 **开始扫描**（默认按 **F10** 停止）。
 3. 扫描完成后，点击 **复制结果** 或 **另存 JSON**（可直接粘贴或导入到 [NUAN5.PRO](https://nuan5.pro/data)）。
 
-> 设计图与服装焕新模式依赖识别索引文件 `resources/scan/catalog.bin`（发行版已内置，本地构建或更新索引可从 [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) 下载并放入 `resources/scan/catalog.bin` 或 `data/catalog.bin`）。
+> 设计图与服装焕新模式依赖识别索引文件 `data/catalog.bin`（发行版已内置，本地构建或更新索引可从 [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) 下载并放入 `data/catalog.bin`）。
 
 ## 结果说明
 

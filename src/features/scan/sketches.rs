@@ -2503,13 +2503,12 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     let ui = UiTransform::new(target.width, target.height);
 
     ctx.session.trace.log(format!(
-        "sketches start: target={}x{} scale={:.4} design={:.1}x{:.1} custom_window={} debug={}",
+        "sketches start: target={}x{} scale={:.4} design={:.1}x{:.1} debug={}",
         target.width,
         target.height,
         ui.scale,
         ui.design_w,
         ui.design_h,
-        ctx.request.custom_window,
         ctx.request.debug_diagnostics
     ));
 

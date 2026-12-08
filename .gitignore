@@ -2,7 +2,7 @@
 /target/
 /dist/
 
-# 扫描结果、裁图证据及本地实验材料
+# 扫描索引、扫描结果、裁图证据及本地实验材料
 /data/
 /results/
 /temp/
@@ -21,9 +21,6 @@ __pycache__/
 /resources/fonts/*.ttf
 /resources/fonts/*.otf
 /resources/fonts/*.ttc
-
-# 扫描索引由 CI 或本地按需获取，不随源码提交
-/resources/scan/catalog.bin
 
 # 提交前钩子依赖；pnpm 安装后由 prepare 脚本注册 husky
 /node_modules/

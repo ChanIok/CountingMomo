@@ -1,6 +1,4 @@
-use std::collections::HashMap;
 use std::ffi::OsString;
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::thread;
@@ -9,7 +7,6 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, IntersectRect,
     MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
@@ -17,20 +14,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindowAsync, WHEEL_DELTA,
-    WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    ShowWindowAsync, WHEEL_DELTA, WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows::core::BOOL;
 
@@ -67,21 +62,9 @@ pub struct SavedWindow {
 // Win32 HWND/WINDOWPLACEMENT values are plain kernel/user handles and POD structs.
 unsafe impl Send for SavedWindow {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowInfo {
-    pub hwnd: HWND,
-    pub pid: u32,
-    pub title: String,
-    pub process_name: String,
-    pub width: i32,
-    pub height: i32,
-    pub minimized: bool,
-}
-
 #[derive(Default)]
 pub struct State {
     pub game: Option<HWND>,
-    pub selected: Option<WindowInfo>,
     pub original: Option<SavedWindow>,
 }
 
@@ -260,159 +243,6 @@ pub fn find(explicit_handle: Option<HWND>, exe: &str) -> Result<HWND, Error> {
         .ok_or_else(|| error_with("error.window.no_main_window", vec![arg(exe)]))
 }
 
-pub fn is_valid_selection(info: &WindowInfo) -> bool {
-    if !unsafe { IsWindow(Some(info.hwnd)) }.as_bool() {
-        return false;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(info.hwnd, Some(&mut pid)) };
-    pid == info.pid
-}
-
-fn read_window_title(hwnd: HWND) -> String {
-    let len = unsafe { GetWindowTextLengthW(hwnd) };
-    if len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; (len + 1) as usize];
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    if copied <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..copied as usize])
-        .trim()
-        .to_string()
-}
-
-fn read_window_class(hwnd: HWND) -> String {
-    let mut buf = [0u16; 128];
-    let copied = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if copied <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..copied as usize])
-}
-
-fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut c_void,
-            size_of::<u32>() as u32,
-        )
-    }
-    .is_ok()
-        && cloaked != 0
-}
-
-struct SelectableCollector<'a> {
-    exclude_pid: u32,
-    processes: &'a HashMap<u32, String>,
-    windows: Vec<WindowInfo>,
-}
-
-unsafe extern "system" fn enum_selectable_proc(hwnd: HWND, data: LPARAM) -> BOOL {
-    let collector = unsafe { &mut *(data.0 as *mut SelectableCollector<'_>) };
-
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == 0 || pid == collector.exclude_pid {
-        return BOOL(1);
-    }
-
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool()
-        || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
-    {
-        return BOOL(1);
-    }
-
-    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || is_cloaked(hwnd) {
-        return BOOL(1);
-    }
-
-    let class_name = read_window_class(hwnd);
-    if matches!(
-        class_name.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
-        return BOOL(1);
-    }
-
-    let title = read_window_title(hwnd);
-    if title.is_empty() {
-        return BOOL(1);
-    }
-
-    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-    let (width, height) = if minimized {
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_err() {
-            return BOOL(1);
-        }
-        (
-            placement.rcNormalPosition.right - placement.rcNormalPosition.left,
-            placement.rcNormalPosition.bottom - placement.rcNormalPosition.top,
-        )
-    } else {
-        let mut rect = RECT::default();
-        if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && rect.right > 0 && rect.bottom > 0 {
-            (rect.right, rect.bottom)
-        } else if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-            (rect.right - rect.left, rect.bottom - rect.top)
-        } else {
-            return BOOL(1);
-        }
-    };
-
-    if width <= 0 || height <= 0 {
-        return BOOL(1);
-    }
-
-    let process_name = collector.processes.get(&pid).cloned().unwrap_or_default();
-    collector.windows.push(WindowInfo {
-        hwnd,
-        pid,
-        title,
-        process_name,
-        width,
-        height,
-        minimized,
-    });
-    BOOL(1)
-}
-
-pub fn list_selectable() -> Vec<WindowInfo> {
-    let exclude_pid = unsafe { GetCurrentProcessId() };
-    let processes: HashMap<u32, String> = list_processes()
-        .into_iter()
-        .map(|entry| (entry.pid, entry.exe))
-        .collect();
-
-    let mut collector = SelectableCollector {
-        exclude_pid,
-        processes: &processes,
-        windows: Vec::new(),
-    };
-    let _ = unsafe {
-        EnumWindows(
-            Some(enum_selectable_proc),
-            LPARAM(&mut collector as *mut _ as isize),
-        )
-    };
-
-    // Float default game windows first while keeping Z-order (most recently active first) otherwise.
-    collector
-        .windows
-        .sort_by_key(|w| !w.process_name.eq_ignore_ascii_case(GAME_EXECUTABLE));
-    collector.windows
-}
-
 pub fn geometry(hwnd: HWND) -> Result<Geometry, Error> {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
         return Err(error("error.window.unavailable"));
@@ -564,43 +394,6 @@ pub fn prepare(
     }
 
     Err(error("error.window.resize_timeout"))
-}
-
-/// Attach to an existing window without altering its size, position, or borders.
-pub fn prepare_keep_current(ctrl: &ScanControl, hwnd: HWND, timeout: f64) -> Result<Target, Error> {
-    if control::stop_requested(ctrl) {
-        return Err(error("error.scan.stopped"));
-    }
-
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
-    if unsafe { IsIconic(hwnd) }.as_bool() {
-        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
-    }
-    while unsafe { IsIconic(hwnd) }.as_bool() {
-        if control::stop_requested(ctrl) {
-            return Err(error("error.scan.stopped"));
-        }
-        if Instant::now() >= deadline {
-            return Err(error("error.window.restore_timeout"));
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-
-    let actual = geometry(hwnd)?;
-    if actual.width < 640 || actual.height < 360 {
-        return Err(error("error.vision.capture_size_mismatch"));
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == 0 {
-        return Err(error("error.window.process_exited"));
-    }
-    Ok(Target {
-        hwnd,
-        pid,
-        width: actual.width,
-        height: actual.height,
-    })
 }
 
 pub fn check(ctrl: &ScanControl, target: &Target, foreground: bool) -> Result<(), Error> {
@@ -915,34 +708,4 @@ pub fn press_key(ctrl: &ScanControl, target: &Target, vk: u16) -> Result<(), Err
         return Err(win_op_error("window.operation.send_input"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn list_selectable_excludes_current_process_and_empty_titles() {
-        let current_pid = unsafe { GetCurrentProcessId() };
-        let windows = list_selectable();
-        for info in &windows {
-            assert_ne!(info.pid, current_pid);
-            assert!(!info.title.is_empty());
-            assert!(info.width > 0 && info.height > 0);
-        }
-    }
-
-    #[test]
-    fn invalid_selection_handle_is_rejected() {
-        let bogus = WindowInfo {
-            hwnd: HWND::default(),
-            pid: 0,
-            title: "None".to_string(),
-            process_name: String::new(),
-            width: 100,
-            height: 100,
-            minimized: false,
-        };
-        assert!(!is_valid_selection(&bogus));
-    }
 }

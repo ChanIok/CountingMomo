@@ -9,8 +9,6 @@ use crate::ui::main_window::Page;
 pub const HEADER_BOTTOM: f32 = 46.0;
 pub const CARD_TOP: f32 = 50.0;
 pub const FOOTER_HEIGHT: f32 = 32.0;
-pub const WINDOW_ITEM_HEIGHT: f32 = 50.0;
-pub const WINDOW_ITEM_GAP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Layout {
@@ -21,7 +19,6 @@ pub struct Layout {
     pub inner_scroll: bool,
     pub divider_y: f32,
     pub catalog_bar: D2D_RECT_F,
-    pub window_picker: D2D_RECT_F,
     pub settings: D2D_RECT_F,
     pub card: D2D_RECT_F,
     pub mode_track: D2D_RECT_F,
@@ -44,9 +41,6 @@ pub struct Layout {
     pub stop_key: D2D_RECT_F,
     pub hotkey_status: D2D_RECT_F,
     pub debug_diagnostics: D2D_RECT_F,
-    pub auto_window: D2D_RECT_F,
-    pub window_list_top: f32,
-    pub refresh_windows: D2D_RECT_F,
     pub summary: D2D_RECT_F,
     pub footer: D2D_RECT_F,
     pub notice: D2D_RECT_F,
@@ -92,19 +86,7 @@ fn measure(
     let chinese = i18n::current(state) == Language::ZhCn;
     let settings_width = if chinese { 72.0 } else { 96.0 };
     result.settings = rect_f(width - 24.0 - settings_width, 8.0, width - 24.0, 40.0);
-    let window_picker_width = if chinese { 96.0 } else { 92.0 };
-    result.window_picker = rect_f(
-        result.settings.left - 8.0 - window_picker_width,
-        8.0,
-        result.settings.left - 8.0,
-        40.0,
-    );
-    let header_right = if view.page == Page::Main {
-        result.window_picker.left - 12.0
-    } else {
-        result.settings.left - 12.0
-    };
-    result.catalog_bar = rect_f(24.0, 12.0, header_right, 36.0);
+    result.catalog_bar = rect_f(24.0, 12.0, result.settings.left - 12.0, 36.0);
 
     let left = 44.0;
     let right = width - 44.0;
@@ -161,44 +143,6 @@ fn measure(
         result.debug_diagnostics = next_row(&mut cursor, left, right, 54.0, 0.0);
         card_bottom = cursor + 20.0;
         result.content_height = card_bottom;
-    } else if view.page == Page::Windows {
-        result.inner_scroll = true;
-        cursor = CARD_TOP + 16.0;
-        result.heading = next_row(&mut cursor, left, right, 26.0, 10.0);
-        let scroll_top = cursor;
-        let item_count_h = if view.window_count > 0 {
-            let count = view.window_count as f32;
-            WINDOW_ITEM_HEIGHT
-                + WINDOW_ITEM_GAP
-                + count * WINDOW_ITEM_HEIGHT
-                + (count - 1.0).max(0.0) * WINDOW_ITEM_GAP
-        } else {
-            WINDOW_ITEM_HEIGHT + WINDOW_ITEM_GAP + 36.0
-        };
-        let natural_bottom = scroll_top + item_count_h + 18.0;
-        card_bottom = natural_bottom.min(result.body_bottom).max(CARD_TOP + 160.0);
-        let scroll_bottom = (card_bottom - 14.0).max(scroll_top + 40.0);
-        let overflows = scroll_top + item_count_h + 4.0 > scroll_bottom;
-        let item_right = if overflows { right - 10.0 } else { right };
-
-        result.auto_window = next_row(
-            &mut cursor,
-            left,
-            item_right,
-            WINDOW_ITEM_HEIGHT,
-            WINDOW_ITEM_GAP,
-        );
-        result.window_list_top = cursor;
-        if view.window_count > 0 {
-            let count = view.window_count as f32;
-            cursor += count * WINDOW_ITEM_HEIGHT + (count - 1.0).max(0.0) * WINDOW_ITEM_GAP;
-        } else {
-            result.description = next_row(&mut cursor, left, item_right, 36.0, 0.0);
-        }
-        result.content_top = scroll_top;
-        result.content_height = cursor + 4.0;
-        result.scroll_viewport =
-            rect_f(24.0 + 12.0, scroll_top, width - 24.0 - 12.0, scroll_bottom);
     } else if view.page == Page::Details {
         result.inner_scroll = true;
         cursor = CARD_TOP + 16.0;
@@ -305,15 +249,6 @@ fn measure(
     if view.page == Page::Settings {
         let repository_width = if chinese { 128.0 } else { 164.0 };
         result.repository = footer_button(width - 20.0 - repository_width, repository_width);
-    } else if view.page == Page::Windows {
-        let refresh_width = if chinese { 100.0 } else { 94.0 };
-        result.refresh_windows = footer_button(width - 20.0 - refresh_width, refresh_width);
-        result.footer = rect_f(
-            24.0,
-            footer_top,
-            result.refresh_windows.left - 12.0,
-            footer_top + FOOTER_HEIGHT,
-        );
     }
     if view.page == Page::Details {
         result.save = footer_button(width - 20.0 - save_w, save_w);

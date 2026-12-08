@@ -42,7 +42,6 @@ pub struct Palette {
     pub soft_hover: D2D1_COLOR_F,
     pub soft_pressed: D2D1_COLOR_F,
     pub track: D2D1_COLOR_F,
-    pub selected_fill: D2D1_COLOR_F,
     pub selected_border: D2D1_COLOR_F,
     pub scrollbar: D2D1_COLOR_F,
     pub danger: D2D1_COLOR_F,
@@ -294,7 +293,6 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
         result.soft_hover = result.soft;
         result.soft_pressed = result.soft;
         result.track = result.soft;
-        result.selected_fill = result.soft;
         result.selected_border = result.accent;
         result.scrollbar = result.text;
         result.danger = result.text;
@@ -307,11 +305,6 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
             .ok_or_else(|| error("error.theme.read_failed"))?;
         apply_accent(&mut result, &settings)
             .map_err(|err| with_detail(error("error.theme.read_failed"), err.message()))?;
-        result.selected_fill = blend(
-            result.secondary,
-            result.accent,
-            if dark { 0.14 } else { 0.06 },
-        );
         result.selected_border = blend(
             result.secondary_border,
             result.accent,

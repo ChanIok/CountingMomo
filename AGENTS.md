@@ -24,7 +24,7 @@ Technology Stack: Pure Rust (edition 2024) native Win32 desktop application with
 ## Domain Invariants
 
 - **Compendium Slots**: Slot positions are fixed per version. Unowned items appear as question mark cards (recorded as `0`) and preserve their slot positions.
-- **Catalog Matching**: Sketches and Glow Up load icon/template metadata from `data/catalog.bin` (override) or `resources/scan/catalog.bin` (downloaded from `https://nuan5.pro/assets/data/counting-momo-catalog.bin` during CI packaging; gitignored), and resolve cards 1-to-1 per category using global maximum-weight bipartite matching (Hungarian algorithm) with multi-frame verification on anomalies.
+- **Catalog Matching**: Sketches and Glow Up load icon/template metadata from `data/catalog.bin` (downloaded from `https://nuan5.pro/assets/data/counting-momo-catalog.bin` during CI packaging; gitignored), and resolve cards 1-to-1 per category using global maximum-weight bipartite matching (Hungarian algorithm) with multi-frame verification on anomalies.
 - **Output Formats**:
   - Compendium: `{"type":"compendium","version":1,"categories":{"<key>":[0,1,...]}}` ordered row-by-row, left-to-right.
   - Sketches: `{"type":"sketches","version":1,"sketches":[...]}`.
@@ -39,7 +39,7 @@ Build Policy: Do not run builds, tests, or launch the game/app automatically. Le
 
 Common commands:
 ```powershell
-# Debug build (syncs resources/scan and resources/categories next to the binary)
+# Debug build (syncs data/catalog.bin next to the binary when present)
 pnpm run build
 
 # Release build
@@ -84,7 +84,7 @@ The application runs as a single native Win32 process with clear thread responsi
     - `features::scan::sketches`: Sketches mode scanner (outfit grids, crafting detail view, and single-item sketch grids)
     - `features::scan::rejuvenate`: Glow Up mode scanner (23-category navigation, card/level reading, and multi-frame fusion)
     - `features::scan::capture`: WGC capture session, D3D11 device/staging textures, and HLSL `cs_5_0` GPU stability compute shader (`mod`, `comparison`)
-  - `features::window`: game window detection, user-selectable custom target window support, temporary vertical borderless resize, and window restore
+  - `features::window`: game window detection, temporary vertical borderless resize, and window restore
   - `features::result`: per-mode scan result storage, JSON serialization, and clipboard/file export
   - `features::settings`: persistent user settings in `data/settings.json` (theme, language, stop key, debug trace, active scan mode)
 - `ui::*` — native Win32 / Direct2D / DirectComposition presentation:
@@ -94,9 +94,10 @@ The application runs as a single native Win32 process with clear thread responsi
 - `utils::*` — shared utilities: `file`, `image` (WIC PNG), `string` (UTF-16 helpers), `clipboard`, `timer` (high-resolution waitable timer)
 
 ### Key Patterns & Invariants
-- **GPU Stability Verification**: After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over the configured comparison rectangle (with optional channel-tolerance thresholds for dynamic backgrounds). A frame is declared stable after remaining unchanged for `0.25s`, and only the stable frame is staged and read back to CPU. Compendium runs at 960x3840 borderless vertical; Sketches and Glow Up use adaptive vertical sizing on the local game window and keep the existing window geometry when targeting a custom window.
+- **GPU Stability Verification**: After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over the configured comparison rectangle (with optional channel-tolerance thresholds for dynamic backgrounds). A frame is declared stable after remaining unchanged for `0.25s`, and only the stable frame is staged and read back to CPU. Compendium runs at 960x3840 borderless vertical; Sketches and Glow Up use adaptive vertical borderless sizing on the game window.
+- **Embedded Static Templates**: Category icons (`resources/categories/*.png`) and `resources/scan/hidden_question.png` are compiled into the executable via `include_bytes!` and decoded through WIC in memory; only `data/catalog.bin` ships externally so game updates can hot-swap it without rebuilding.
 - **Win32 Reentrancy Safety**: UI state subsystems use separate `RefCell`s inside `AppState`. Window procedures and helpers drop borrows before invoking reentrant Win32 calls (`CreateWindowExW`, `DestroyWindow`, `ShowWindow`, `SetWindowPos`, `SetCapture`/`ReleaseCapture`, `MessageBoxW`, `GetSaveFileNameW`).
-- **Portable Data Storage**: User data resides strictly in `data/` adjacent to the executable (`data/settings.json`, `data/diagnostics/`). AppData is not used.
+- **Portable Data Storage**: Runtime data resides strictly in `data/` adjacent to the executable (`data/catalog.bin`, `data/settings.json`, `data/diagnostics/`). AppData is not used.
 
 ## Naming & Code Conventions
 - Standard Rust conventions (`snake_case` modules/functions/variables, `PascalCase` types/enums, `SCREAMING_SNAKE_CASE` constants).

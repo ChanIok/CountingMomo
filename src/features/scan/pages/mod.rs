@@ -13,7 +13,6 @@ use crate::features::scan::runtime::{self, ScanInterrupt};
 use crate::features::scan::state::WorkerContext;
 use crate::features::scan::types::{Anchor, Page, Stage};
 use crate::features::window;
-use crate::utils::file;
 use crate::vision::{BgrImage, GrayImage};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -305,8 +304,7 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
 }
 
 pub fn begin(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
-    let root = runtime::must(&ctx.control, file::executable_directory())?;
-    let templates = runtime::must(&ctx.control, load_templates(&root.join("resources/scan")))?;
+    let templates = runtime::must(&ctx.control, load_templates())?;
     ctx.session.pages.templates = templates;
     Ok(())
 }

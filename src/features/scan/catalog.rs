@@ -193,18 +193,15 @@ pub fn rejuv_category_key(minor: u16) -> &'static str {
 }
 
 pub fn resolve_catalog_path() -> Result<PathBuf, Error> {
-    let root = file::executable_directory()?;
-    let override_path = root.join("data").join("catalog.bin");
-    if override_path.is_file() {
-        return Ok(override_path);
-    }
-    let bundled = root.join("resources").join("scan").join("catalog.bin");
-    if bundled.is_file() {
-        return Ok(bundled);
+    let path = file::executable_directory()?
+        .join("data")
+        .join("catalog.bin");
+    if path.is_file() {
+        return Ok(path);
     }
     Err(error_with(
         "error.catalog.missing",
-        vec![arg(path_utf8(&bundled))],
+        vec![arg(path_utf8(&path))],
     ))
 }
 
@@ -2046,12 +2043,12 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn loads_bundled_catalog_when_present() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/scan/catalog.bin");
+    fn loads_local_catalog_when_present() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/catalog.bin");
         if !path.is_file() {
             return;
         }
-        let cat = load_from_path(&path).expect("load resources/scan/catalog.bin");
+        let cat = load_from_path(&path).expect("load data/catalog.bin");
         assert!(!cat.meta.game_version.is_empty());
         assert!(cat.meta.generated_at > 0);
         assert_eq!(

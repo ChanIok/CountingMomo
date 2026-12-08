@@ -1246,13 +1246,12 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     let entry_anim_ms = (cols + vis_rows - 1) * 70 + 220;
 
     ctx.session.trace.log(format!(
-        "rejuvenate start: target={}x{} scale={:.4} design={:.1}x{:.1} cols={cols} vis_rows={vis_rows} entry_anim_ms={entry_anim_ms} custom_window={} debug={}",
+        "rejuvenate start: target={}x{} scale={:.4} design={:.1}x{:.1} cols={cols} vis_rows={vis_rows} entry_anim_ms={entry_anim_ms} debug={}",
         target.width,
         target.height,
         ui.scale,
         ui.design_w,
         ui.design_h,
-        ctx.request.custom_window,
         ctx.request.debug_diagnostics
     ));
 

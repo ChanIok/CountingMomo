@@ -95,7 +95,7 @@ pub fn prepare_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     Ok(())
 }
 
-/// Prepare target window for Sketches / Rejuvenate modes (adaptive resize policy).
+/// Prepare game window for Sketches / Rejuvenate modes (tall borderless vertical layout).
 pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     // Validate catalog before touching or activating the game window.
     let loaded = must(&ctx.control, catalog::load())?;
@@ -119,34 +119,25 @@ pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterru
         window::find(explicit, window::GAME_EXECUTABLE),
     )?;
 
-    let resize_vertical = matches!(ctx.request.mode, ScanMode::Rejuvenate | ScanMode::Sketches)
-        && !ctx.request.custom_window;
     ctx.session.progress.stage = Stage::AdjustingWindow;
     publish_progress(ctx);
 
-    let target = if resize_vertical {
-        let target_h = if ctx.request.mode == ScanMode::Sketches {
-            sketches_vertical_height()
-        } else {
-            CATALOG_VERTICAL_HEIGHT
-        };
-        must(
-            &ctx.control,
-            window::prepare(
-                &ctx.control,
-                &mut ctx.original_window,
-                found,
-                CATALOG_VERTICAL_WIDTH,
-                target_h,
-                FRAME_TIMEOUT,
-            ),
-        )?
+    let target_h = if ctx.request.mode == ScanMode::Sketches {
+        sketches_vertical_height()
     } else {
-        must(
-            &ctx.control,
-            window::prepare_keep_current(&ctx.control, found, FRAME_TIMEOUT),
-        )?
+        CATALOG_VERTICAL_HEIGHT
     };
+    let target = must(
+        &ctx.control,
+        window::prepare(
+            &ctx.control,
+            &mut ctx.original_window,
+            found,
+            CATALOG_VERTICAL_WIDTH,
+            target_h,
+            FRAME_TIMEOUT,
+        ),
+    )?;
     ctx.session.resources.target = target;
 
     ctx.session.progress.stage = Stage::WaitingForeground;

@@ -38,10 +38,6 @@ pub enum Action {
     View,
     StopKey,
     DebugDiagnostics,
-    WindowPicker,
-    RefreshWindows,
-    SelectAutoWindow,
-    SelectWindow(usize),
     SelectMode(ScanMode),
 }
 
@@ -222,7 +218,6 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
     let primary = spec.style == Style::Primary;
     let secondary = spec.style == Style::Secondary;
     let segment = spec.style == Style::Segment;
-    let is_option = secondary && !spec.subtitle.is_empty() && spec.accessory == Accessory::None;
     let mut normal = if primary {
         colors.accent
     } else if segment {
@@ -237,8 +232,6 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
             c.a = 0.0;
             c
         }
-    } else if is_option && spec.selected && spec.enabled {
-        colors.selected_fill
     } else if secondary {
         colors.secondary
     } else {
@@ -277,8 +270,6 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         } else {
             colors.soft_hover
         }
-    } else if is_option && spec.selected && spec.enabled {
-        colors.selected_fill
     } else if secondary {
         colors.secondary_hover
     } else {
@@ -502,74 +493,6 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                         val_color,
                         Alignment::Trailing,
                         DEFAULT_FONT,
-                    );
-                }
-            } else if !spec.subtitle.is_empty() {
-                if spec.selected && spec.enabled {
-                    let pill_w = (3.0 * scale).round() * px;
-                    let pill_l = (4.0 * scale).round() * px;
-                    let pill_t = (10.0 * scale).round() * px;
-                    let pill_b = ((height - 10.0) * scale).round() * px;
-                    drawing::fill(
-                        target,
-                        rect_f(pill_l, pill_t, pill_l + pill_w, pill_b),
-                        colors.accent,
-                        pill_w * 0.5,
-                    );
-                }
-                let text_right = if spec.selected {
-                    width - 36.0
-                } else {
-                    width - 14.0
-                };
-                if spec.selected {
-                    drawing::text_single_line_semibold(
-                        app,
-                        target,
-                        &spec.label,
-                        rect_f(16.0, 5.0, text_right, 27.0),
-                        14.0,
-                        foreground,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                } else {
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.label,
-                        rect_f(16.0, 5.0, text_right, 27.0),
-                        14.0,
-                        foreground,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                }
-                drawing::text_single_line(
-                    app,
-                    target,
-                    &spec.subtitle,
-                    rect_f(16.0, 27.0, text_right, height - 5.0),
-                    12.0,
-                    colors.muted,
-                    Alignment::Leading,
-                    DEFAULT_FONT,
-                );
-                if spec.selected {
-                    let check_color = if colors.high_contrast {
-                        foreground
-                    } else {
-                        colors.accent
-                    };
-                    drawing::text(
-                        app,
-                        target,
-                        "\u{E73E}",
-                        rect_f(width - 32.0, 0.0, width - 10.0, height),
-                        12.0,
-                        check_color,
-                        Alignment::Center,
-                        ICON_FONT,
                     );
                 }
             } else if !spec.icon.is_empty() {

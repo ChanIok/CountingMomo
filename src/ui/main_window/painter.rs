@@ -9,7 +9,7 @@ use crate::features::scan::{Phase, ScanMode};
 use crate::ui::button::{self, Accessory, Action, Spec, Style};
 use crate::ui::composition;
 use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, point_f, rect_f};
-use crate::ui::main_window::layout::{HEADER_BOTTOM, WINDOW_ITEM_GAP, WINDOW_ITEM_HEIGHT};
+use crate::ui::main_window::layout::HEADER_BOTTOM;
 use crate::ui::main_window::{Page, State};
 use crate::ui::theme::{self, Palette};
 
@@ -175,38 +175,8 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
             }
         };
 
-    let make_option =
-        |action: Action, label: String, subtitle: String, bounds: D2D_RECT_F, selected: bool| {
-            let mut adjusted = bounds;
-            adjusted.top -= window.scroll_y;
-            adjusted.bottom -= window.scroll_y;
-            Spec {
-                action,
-                label,
-                subtitle,
-                value: String::new(),
-                accessory: Accessory::None,
-                bounds: adjusted,
-                clip: layout.scroll_viewport,
-                style: Style::Secondary,
-                enabled: true,
-                icon: String::new(),
-                focused: view.focused == action,
-                selected,
-            }
-        };
-
     // Push buttons in natural visual order (Header -> Mode tabs -> Card body -> Footer) for Tab navigation.
     if view.page == Page::Main {
-        result.push(make_button(
-            Action::WindowPicker,
-            i18n::tr(state, "action.select_window"),
-            layout.window_picker,
-            Style::Quiet,
-            !active,
-            false,
-            "\u{E7F4}",
-        ));
         result.push(make_button(
             Action::Settings,
             i18n::tr(state, "action.settings"),
@@ -381,62 +351,6 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                 false,
                 "\u{E8A7}",
             ));
-        } else if view.page == Page::Windows {
-            result.push(make_option(
-                Action::SelectAutoWindow,
-                i18n::tr(state, "window.auto_title"),
-                i18n::tr(state, "window.auto_subtitle"),
-                layout.auto_window,
-                !view.target_selected,
-            ));
-            for (idx, item) in window.window_candidates.iter().enumerate() {
-                let top =
-                    layout.window_list_top + idx as f32 * (WINDOW_ITEM_HEIGHT + WINDOW_ITEM_GAP);
-                let bounds = rect_f(
-                    layout.auto_window.left,
-                    top,
-                    layout.auto_window.right,
-                    top + WINDOW_ITEM_HEIGHT,
-                );
-                let source = if item.process_name.is_empty() {
-                    format!("PID {}", item.pid)
-                } else {
-                    item.process_name.clone()
-                };
-                let subtitle = if item.minimized {
-                    i18n::tr_with(
-                        state,
-                        "window.item_subtitle_minimized",
-                        vec![arg(source), arg(item.width), arg(item.height)],
-                    )
-                } else {
-                    i18n::tr_with(
-                        state,
-                        "window.item_subtitle",
-                        vec![arg(source), arg(item.width), arg(item.height)],
-                    )
-                };
-                let selected = view.target_selected && view.selected_hwnd == item.hwnd.0 as isize;
-                result.push(make_option(
-                    Action::SelectWindow(idx),
-                    item.title.clone(),
-                    subtitle,
-                    bounds,
-                    selected,
-                ));
-            }
-            result.push(Spec {
-                action: Action::RefreshWindows,
-                label: i18n::tr(state, "action.refresh"),
-                bounds: layout.refresh_windows,
-                clip: full_clip,
-                style: Style::Quiet,
-                enabled: true,
-                icon: "\u{E72C}".to_string(),
-                focused: view.focused == Action::RefreshWindows,
-                ..Default::default()
-            });
-            return result;
         } else {
             result.push(make_button(
                 Action::Save,
@@ -604,15 +518,10 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                     if layout.inner_scroll {
                         // Fixed rounded card with pinned heading; only inner list viewport scrolls.
                         drawing::fill(target, layout.card, colors.card, 8.0);
-                        let heading_key = if view.page == Page::Windows {
-                            "window.picker_heading"
-                        } else {
-                            "action.details"
-                        };
                         drawing::text_semibold(
                             state,
                             target,
-                            &i18n::tr(state, heading_key),
+                            &i18n::tr(state, "action.details"),
                             layout.heading,
                             16.0,
                             colors.text,
@@ -627,20 +536,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                             target.SetTransform(&scrolled);
                         }
 
-                        if view.page == Page::Windows {
-                            if view.window_count == 0 {
-                                drawing::text(
-                                    state,
-                                    target,
-                                    &i18n::tr(state, "window.picker_empty"),
-                                    layout.description,
-                                    13.0,
-                                    colors.muted,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            }
-                        } else if view.page == Page::Details {
+                        if view.page == Page::Details {
                             if !view.warning.is_empty() {
                                 drawing::fill(target, layout.warning, colors.soft, 6.0);
                                 drawing::outline(target, layout.warning, colors.danger, 6.0, px);
@@ -1072,51 +968,23 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                     DEFAULT_FONT,
                                 );
                             }
-                            if view.target_selected {
-                                let (status_text, status_color) = if view.target_valid {
-                                    (
-                                        i18n::tr_with(
-                                            state,
-                                            "window.selected_status",
-                                            vec![arg(&view.target_label)],
-                                        ),
-                                        colors.muted,
-                                    )
-                                } else {
-                                    (
-                                        i18n::tr(state, "window.selected_unavailable"),
-                                        colors.danger,
-                                    )
-                                };
-                                drawing::text_single_line(
+                            drawing::text(
+                                state,
+                                target,
+                                &i18n::tr(
                                     state,
-                                    target,
-                                    &status_text,
-                                    layout.action_description,
-                                    13.0,
-                                    status_color,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            } else {
-                                drawing::text(
-                                    state,
-                                    target,
-                                    &i18n::tr(
-                                        state,
-                                        if view.target_valid {
-                                            "scan.game_running"
-                                        } else {
-                                            "scan.start_game"
-                                        },
-                                    ),
-                                    layout.action_description,
-                                    13.0,
-                                    colors.muted,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            }
+                                    if view.game_running {
+                                        "scan.game_running"
+                                    } else {
+                                        "scan.start_game"
+                                    },
+                                ),
+                                layout.action_description,
+                                13.0,
+                                colors.muted,
+                                Alignment::Leading,
+                                DEFAULT_FONT,
+                            );
                         } else {
                             drawing::text_semibold(
                                 state,
@@ -1145,33 +1013,6 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                 Alignment::Leading,
                                 DEFAULT_FONT,
                             );
-                            if view.target_selected {
-                                let (status_text, status_color) = if view.target_valid {
-                                    (
-                                        i18n::tr_with(
-                                            state,
-                                            "window.selected_status",
-                                            vec![arg(&view.target_label)],
-                                        ),
-                                        colors.muted,
-                                    )
-                                } else {
-                                    (
-                                        i18n::tr(state, "window.selected_unavailable"),
-                                        colors.danger,
-                                    )
-                                };
-                                drawing::text_single_line(
-                                    state,
-                                    target,
-                                    &status_text,
-                                    layout.action_description,
-                                    13.0,
-                                    status_color,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            }
                         }
 
                         unsafe { target.SetTransform(&origin) };
@@ -1197,22 +1038,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                         unsafe { target.PopAxisAlignedClip() };
                     }
 
-                    if view.page == Page::Windows {
-                        drawing::text_single_line(
-                            state,
-                            target,
-                            &i18n::tr_with(
-                                state,
-                                "window.picker_count",
-                                vec![arg(view.window_count)],
-                            ),
-                            layout.footer,
-                            13.0,
-                            colors.muted,
-                            Alignment::Leading,
-                            DEFAULT_FONT,
-                        );
-                    } else if view.page == Page::Main
+                    if view.page == Page::Main
                         && (!view.hotkey_available || view.phase == Phase::Ready)
                     {
                         let footer_text = if view.hotkey_available {

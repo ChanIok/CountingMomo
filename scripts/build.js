@@ -33,10 +33,9 @@ if (result.status !== 0) {
   process.exit(result.status ?? 1);
 }
 
-const outResources = path.join(root, "target", mode, "resources");
-fs.mkdirSync(outResources, { recursive: true });
-for (const name of ["scan", "categories"]) {
-  fs.cpSync(path.join(root, "resources", name), path.join(outResources, name), {
-    recursive: true,
-  });
+const catalog = path.join(root, "data/catalog.bin");
+if (fs.existsSync(catalog)) {
+  const outData = path.join(root, "target", mode, "data");
+  fs.mkdirSync(outData, { recursive: true });
+  fs.copyFileSync(catalog, path.join(outData, "catalog.bin"));
 }

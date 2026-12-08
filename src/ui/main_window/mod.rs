@@ -63,7 +63,6 @@ pub enum Page {
     Main,
     Settings,
     Details,
-    Windows,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -96,12 +95,7 @@ pub struct View {
     pub has_success: bool,
     pub diagnostic: bool,
     pub copied: bool,
-    pub target_selected: bool,
-    pub target_valid: bool,
-    pub target_label: String,
-    pub selected_hwnd: isize,
-    pub window_count: i32,
-    pub window_list_revision: u64,
+    pub game_running: bool,
     pub catalog_status: scan::catalog::CatalogStatus,
 }
 
@@ -131,8 +125,6 @@ pub struct State {
     pub focused: Action,
     pub recording_stop_key: bool,
     pub stop_key_candidate: i32,
-    pub window_candidates: Vec<window::WindowInfo>,
-    pub window_list_revision: u64,
     pub last_auto_probe: Option<Instant>,
     pub catalog_status: scan::catalog::CatalogStatus,
 }
@@ -168,8 +160,6 @@ impl Default for State {
             focused: Action::None,
             recording_stop_key: false,
             stop_key_candidate: 0,
-            window_candidates: Vec::new(),
-            window_list_revision: 0,
             last_auto_probe: None,
             catalog_status: scan::catalog::CatalogStatus::Missing,
         }
@@ -283,25 +273,11 @@ fn build_view(state: &AppState) -> View {
     let scan = state.scan.borrow();
     let settings = state.settings.borrow();
     let res = state.result.borrow();
-    let (target_selected, target_valid, target_label, selected_hwnd) = {
-        let win = state.window.borrow();
-        if let Some(selected) = &win.selected {
-            (
-                true,
-                window::is_valid_selection(selected),
-                selected.title.clone(),
-                selected.hwnd.0 as isize,
-            )
-        } else {
-            (
-                false,
-                win.game
-                    .is_some_and(|h| unsafe { IsWindow(Some(h)) }.as_bool()),
-                String::new(),
-                0,
-            )
-        }
-    };
+    let game_running = state
+        .window
+        .borrow()
+        .game
+        .is_some_and(|h| unsafe { IsWindow(Some(h)) }.as_bool());
 
     let stop_key = settings.values.stop_key;
     let stop_key_text = format!("F{stop_key}");
@@ -364,12 +340,7 @@ fn build_view(state: &AppState) -> View {
         has_success: mode_outcome.is_some(),
         diagnostic: !scan.diagnostic.as_os_str().is_empty(),
         copied: mw.copied_mode == Some(scan.mode),
-        target_selected,
-        target_valid,
-        target_label,
-        selected_hwnd,
-        window_count: mw.window_candidates.len() as i32,
-        window_list_revision: mw.window_list_revision,
+        game_running,
         catalog_status: mw.catalog_status.clone(),
     };
 
@@ -457,68 +428,6 @@ fn command(state: &AppState, id: Action) {
         Action::Settings => {
             state.main_window.borrow_mut().page = Page::Settings;
         }
-        Action::WindowPicker if !scan::running(state) => {
-            let candidates = window::list_selectable();
-            let mut mw = state.main_window.borrow_mut();
-            mw.window_candidates = candidates;
-            mw.window_list_revision = mw.window_list_revision.wrapping_add(1);
-            mw.page = Page::Windows;
-        }
-        Action::RefreshWindows => {
-            let candidates = window::list_selectable();
-            let mut mw = state.main_window.borrow_mut();
-            mw.window_candidates = candidates;
-            mw.window_list_revision = mw.window_list_revision.wrapping_add(1);
-            mw.redraw = true;
-            mw.repaint_buttons = true;
-        }
-        Action::SelectAutoWindow => {
-            let auto_hwnd = window::find(None, window::GAME_EXECUTABLE).ok();
-            {
-                let mut win = state.window.borrow_mut();
-                win.selected = None;
-                win.game = auto_hwnd;
-            }
-            let mut mw = state.main_window.borrow_mut();
-            mw.page = Page::Main;
-            mw.focused = Action::None;
-            mw.scroll_y = 0.0;
-            mw.wheel_delta = 0;
-            mw.last_auto_probe = Some(Instant::now());
-        }
-        Action::SelectWindow(idx) => {
-            let chosen = state
-                .main_window
-                .borrow()
-                .window_candidates
-                .get(idx)
-                .cloned();
-            if let Some(info) = chosen
-                && window::is_valid_selection(&info)
-            {
-                {
-                    let mut win = state.window.borrow_mut();
-                    win.selected = Some(info.clone());
-                    win.game = Some(info.hwnd);
-                }
-                let mut mw = state.main_window.borrow_mut();
-                mw.page = Page::Main;
-                mw.focused = Action::None;
-                mw.scroll_y = 0.0;
-                mw.wheel_delta = 0;
-            } else {
-                let candidates = window::list_selectable();
-                {
-                    let mut mw = state.main_window.borrow_mut();
-                    mw.window_candidates = candidates;
-                    mw.window_list_revision = mw.window_list_revision.wrapping_add(1);
-                    mw.redraw = true;
-                    mw.repaint_buttons = true;
-                }
-                notify(state, error("error.window.invalid_handle"));
-                return;
-            }
-        }
         Action::SelectMode(new_mode) if !scan::running(state) => {
             let changed = state.scan.borrow_mut().switch_mode(new_mode);
             if changed {
@@ -565,10 +474,7 @@ fn command(state: &AppState, id: Action) {
         _ => {}
     }
 
-    if matches!(
-        id,
-        Action::Settings | Action::Details | Action::WindowPicker | Action::Back
-    ) {
+    if matches!(id, Action::Settings | Action::Details | Action::Back) {
         let mut mw = state.main_window.borrow_mut();
         mw.focused = Action::None;
         mw.scroll_y = 0.0;
@@ -838,8 +744,6 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                                 | Action::StopKey
                                 | Action::DebugDiagnostics
                                 | Action::Primary
-                                | Action::SelectAutoWindow
-                                | Action::SelectWindow(_)
                                 | Action::SelectMode(_)
                         ) {
                             let vp = mw.layout.scroll_viewport;
@@ -1035,7 +939,6 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     let phase = state.scan.borrow().phase;
                     mw.page == Page::Main
                         && phase == scan::Phase::Ready
-                        && win.selected.is_none()
                         && !win
                             .game
                             .is_some_and(|h| unsafe { IsWindow(Some(h)) }.as_bool())
@@ -1240,7 +1143,6 @@ pub fn refresh(state: &AppState) {
                 || mw.view.diagnostic != next.diagnostic
                 || mw.view.warning.is_empty() != next.warning.is_empty()
                 || mw.view.summary_count != next.summary_count
-                || mw.view.window_count != next.window_count
                 || mw.view.language_label != next.language_label;
             mw.view = next;
             mw.redraw = true;
@@ -1504,48 +1406,6 @@ mod tests {
             SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
         }
         assert_eq!(state.main_window.borrow().page, Page::Main);
-        assert!(!state.main_window.borrow().graphics_failed);
-        assert!(!state.main_window.borrow().closing);
-
-        // Open the Window Picker page from the Main header and paint it.
-        let (wx, wy) = {
-            let mw = state.main_window.borrow();
-            let scale = mw.dpi as f32 / 96.0;
-            let b = mw.layout.window_picker;
-            (
-                ((b.left + b.right) * 0.5 * scale) as i32,
-                ((b.top + b.bottom) * 0.5 * scale) as i32,
-            )
-        };
-        let wp_lparam = pack_point(wx, wy);
-        unsafe {
-            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(wp_lparam));
-            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(wp_lparam));
-            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(wp_lparam));
-            SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
-        }
-        assert_eq!(state.main_window.borrow().page, Page::Windows);
-        assert!(!state.main_window.borrow().graphics_failed);
-
-        // Click Auto-detect option to return to Main page cleanly.
-        let (ax, ay) = {
-            let mw = state.main_window.borrow();
-            let scale = mw.dpi as f32 / 96.0;
-            let b = mw.layout.auto_window;
-            (
-                ((b.left + b.right) * 0.5 * scale) as i32,
-                ((b.top + b.bottom) * 0.5 * scale) as i32,
-            )
-        };
-        let auto_lparam = pack_point(ax, ay);
-        unsafe {
-            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(auto_lparam));
-            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(auto_lparam));
-            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(auto_lparam));
-            SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
-        }
-        assert_eq!(state.main_window.borrow().page, Page::Main);
-        assert!(state.window.borrow().selected.is_none());
         assert!(!state.main_window.borrow().graphics_failed);
         assert!(!state.main_window.borrow().closing);
 

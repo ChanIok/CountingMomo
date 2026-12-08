@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use crate::core::{Error, arg, error, error_with};
 use crate::features::scan::layout;
 use crate::features::scan::pages::PageTemplates;
@@ -87,8 +85,13 @@ fn corner_contrast(gray: &GrayImage, x: i32, y: i32) -> f64 {
     quantile_sorted(&pixels, CORNER_HIGH_QUANTILE) - quantile_sorted(&pixels, CORNER_LOW_QUANTILE)
 }
 
-fn load_template(path: &Path, search_rect: BoxRect) -> Result<GrayImage, Error> {
-    let img = image::load(path)?;
+const HIDDEN_QUESTION_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/scan/hidden_question.png"
+));
+
+fn load_template(bytes: &[u8], name: &str, search_rect: BoxRect) -> Result<GrayImage, Error> {
+    let img = image::load_memory(bytes, name)?;
     let area = layout::rect(&search_rect);
     if img.width() as i32 > area.width || img.height() as i32 > area.height {
         return Err(error("error.vision.template_too_large"));
@@ -119,9 +122,12 @@ fn scrollbar_visible(img: &BgrImage) -> bool {
     quantile(contrasts, 0.5) >= SCROLLBAR_PRESENCE_MIN_CONTRAST
 }
 
-pub fn load_templates(directory: &Path) -> Result<PageTemplates, Error> {
-    let hidden_question =
-        load_template(&directory.join("hidden_question.png"), HIDDEN_SEARCH_RECT)?;
+pub fn load_templates() -> Result<PageTemplates, Error> {
+    let hidden_question = load_template(
+        HIDDEN_QUESTION_PNG,
+        "hidden_question.png",
+        HIDDEN_SEARCH_RECT,
+    )?;
     Ok(PageTemplates { hidden_question })
 }
 
@@ -404,14 +410,12 @@ pub fn locate_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     #[test]
     fn load_real_hidden_question_template() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/scan");
-        let templates = load_templates(&dir).expect("failed to load hidden_question.png");
+        let templates = load_templates().expect("failed to load embedded hidden_question.png");
         assert!(!templates.hidden_question.is_empty());
         let (_, dev) = templates.hidden_question.mean_std_dev();
         assert!(dev >= CONTENT_MIN_DEVIATION);

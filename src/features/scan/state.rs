@@ -25,7 +25,6 @@ unsafe impl Sync for SafeHandle {}
 #[derive(Debug, Clone)]
 pub struct Request {
     pub mode: ScanMode,
-    pub custom_window: bool,
     pub hwnd: HWND,
     pub diagnostic_root: PathBuf,
     pub debug_diagnostics: bool,
@@ -39,7 +38,6 @@ impl Default for Request {
     fn default() -> Self {
         Self {
             mode: ScanMode::Compendium,
-            custom_window: false,
             hwnd: HWND::default(),
             diagnostic_root: PathBuf::new(),
             debug_diagnostics: false,
