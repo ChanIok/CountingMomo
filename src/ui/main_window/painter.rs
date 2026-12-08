@@ -5,7 +5,7 @@ use windows_numerics::Matrix3x2;
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg};
 use crate::features::scan::catalog::{self, CatalogStatus};
-use crate::features::scan::{Phase, ScanMode};
+use crate::features::scan::{Phase, ScanMode, Stage};
 use crate::ui::button::{self, Accessory, Action, Spec, Style};
 use crate::ui::composition;
 use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, point_f, rect_f};
@@ -131,6 +131,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
 
     let make_setting_value = |action: Action,
                               label: String,
+                              subtitle: String,
                               value: String,
                               bounds: D2D_RECT_F,
                               enabled: bool,
@@ -141,7 +142,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
         Spec {
             action,
             label,
-            subtitle: String::new(),
+            subtitle,
             value,
             accessory: Accessory::Value,
             bounds: adjusted,
@@ -176,6 +177,33 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
         };
 
     // Push buttons in natural visual order (Header -> Mode tabs -> Card body -> Footer) for Tab navigation.
+    if view.exe_update_required.is_some() {
+        result.push(make_button(
+            Action::OpenReleases,
+            i18n::tr(state, "action.update_app"),
+            layout.header_action,
+            Style::Quiet,
+            true,
+            false,
+            "\u{E8A7}",
+        ));
+    } else if view.page != Page::Settings
+        && !view.catalog_checking
+        && matches!(
+            view.catalog_status,
+            CatalogStatus::Missing | CatalogStatus::Invalid | CatalogStatus::CatalogTooOld { .. }
+        )
+    {
+        result.push(make_button(
+            Action::RefreshCatalog,
+            i18n::tr(state, "action.download_catalog"),
+            layout.header_action,
+            Style::Quiet,
+            !active,
+            false,
+            "\u{E896}",
+        ));
+    }
     if view.page == Page::Main {
         result.push(make_button(
             Action::Settings,
@@ -303,6 +331,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
             result.push(make_setting_value(
                 Action::Theme,
                 i18n::tr(state, "settings.theme"),
+                String::new(),
                 view.theme_label.clone(),
                 layout.theme,
                 true,
@@ -311,6 +340,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
             result.push(make_setting_value(
                 Action::Language,
                 i18n::tr(state, "settings.language"),
+                String::new(),
                 view.language_label.clone(),
                 layout.language,
                 true,
@@ -319,6 +349,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
             result.push(make_setting_value(
                 Action::StopKey,
                 i18n::tr(state, "settings.stop_key"),
+                String::new(),
                 view.stop_key_value.clone(),
                 layout.stop_key,
                 !active,
@@ -330,6 +361,15 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                 i18n::tr(state, "settings.debug_diagnostics_desc"),
                 layout.debug_diagnostics,
                 view.debug_diagnostics,
+            ));
+            result.push(make_setting_value(
+                Action::RefreshCatalog,
+                i18n::tr(state, "settings.catalog"),
+                view.catalog_status_note.clone(),
+                view.catalog_action_label.clone(),
+                layout.catalog_refresh,
+                !active && !view.catalog_checking,
+                view.catalog_checking,
             ));
             if view.diagnostic {
                 result.push(make_button(
@@ -412,88 +452,42 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
 
                     let bar = layout.catalog_bar;
                     let bar_w = (bar.right - bar.left).max(0.0);
-                    match &view.catalog_status {
-                        CatalogStatus::Ready(meta) => {
-                            let badge_text = i18n::tr_with(
-                                state,
-                                "catalog.version_badge",
-                                vec![arg(&meta.game_version)],
-                            );
-                            let updated_text = i18n::tr_with(
-                                state,
-                                "catalog.updated",
-                                vec![arg(catalog::format_local_timestamp(meta.generated_at))],
-                            );
+                    let draw_catalog_bar =
+                        |badge_text: &str,
+                         detail_text: &str,
+                         pill_fill: D2D1_COLOR_F,
+                         pill_border: Option<D2D1_COLOR_F>,
+                         badge_color: D2D1_COLOR_F,
+                         detail_color: D2D1_COLOR_F| {
                             let measured = drawing::measure_text_width(
                                 state,
-                                &badge_text,
+                                badge_text,
                                 12.0,
                                 true,
                                 DEFAULT_FONT,
                             );
                             let pill_w = (measured + 16.0).clamp(48.0, bar_w);
-                            let pill = rect_f(bar.left, bar.top, bar.left + pill_w, bar.bottom);
-                            drawing::fill(target, pill, colors.accent, 4.0);
-                            drawing::text_single_line_semibold(
-                                state,
-                                target,
-                                &badge_text,
-                                pill,
-                                12.0,
-                                colors.accent_text,
-                                Alignment::Center,
-                                DEFAULT_FONT,
-                            );
-                            let detail_left = pill.right + 8.0;
-                            if detail_left + 12.0 < bar.right {
-                                drawing::text_single_line(
-                                    state,
-                                    target,
-                                    &updated_text,
-                                    rect_f(detail_left, bar.top, bar.right, bar.bottom),
-                                    12.5,
-                                    colors.muted,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
+                            let pill = if pill_border.is_some() {
+                                rect_f(
+                                    bar.left + half_px,
+                                    bar.top + half_px,
+                                    (bar.left + pill_w - half_px).max(bar.left + half_px),
+                                    bar.bottom - half_px,
+                                )
+                            } else {
+                                rect_f(bar.left, bar.top, bar.left + pill_w, bar.bottom)
+                            };
+                            drawing::fill(target, pill, pill_fill, 4.0);
+                            if let Some(border) = pill_border {
+                                drawing::outline(target, pill, border, 4.0, px);
                             }
-                        }
-                        CatalogStatus::Missing | CatalogStatus::Invalid => {
-                            let (badge_text, detail_text) =
-                                if view.catalog_status == CatalogStatus::Missing {
-                                    (
-                                        i18n::tr(state, "catalog.missing_badge"),
-                                        i18n::tr(state, "catalog.missing_detail"),
-                                    )
-                                } else {
-                                    (
-                                        i18n::tr(state, "catalog.invalid_badge"),
-                                        i18n::tr(state, "catalog.invalid_detail"),
-                                    )
-                                };
-                            let measured = drawing::measure_text_width(
-                                state,
-                                &badge_text,
-                                12.0,
-                                true,
-                                DEFAULT_FONT,
-                            );
-                            let pill_w = (measured + 16.0).clamp(48.0, bar_w);
-                            let pill = rect_f(
-                                bar.left + half_px,
-                                bar.top + half_px,
-                                (bar.left + pill_w - half_px).max(bar.left + half_px),
-                                bar.bottom - half_px,
-                            );
-                            drawing::fill(target, pill, colors.soft, 4.0);
-                            drawing::outline(target, pill, colors.danger, 4.0, px);
                             drawing::text_single_line_semibold(
                                 state,
                                 target,
-                                &badge_text,
+                                badge_text,
                                 rect_f(bar.left, bar.top, bar.left + pill_w, bar.bottom),
                                 12.0,
-                                colors.danger,
+                                badge_color,
                                 Alignment::Center,
                                 DEFAULT_FONT,
                             );
@@ -502,14 +496,111 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                 drawing::text_single_line(
                                     state,
                                     target,
-                                    &detail_text,
+                                    detail_text,
                                     rect_f(detail_left, bar.top, bar.right, bar.bottom),
                                     12.5,
-                                    colors.danger,
+                                    detail_color,
                                     Alignment::Leading,
                                     DEFAULT_FONT,
                                 );
                             }
+                        };
+
+                    if let Some(req) = &view.exe_update_required {
+                        let badge_text = i18n::tr(state, "catalog.exe_too_old_badge");
+                        let detail_text = if req.min_version.is_unbounded() {
+                            i18n::tr(state, "catalog.exe_too_old_detail_generic")
+                        } else {
+                            i18n::tr_with(
+                                state,
+                                "catalog.exe_too_old_detail",
+                                vec![arg(req.min_version)],
+                            )
+                        };
+                        draw_catalog_bar(
+                            &badge_text,
+                            &detail_text,
+                            colors.soft,
+                            Some(colors.danger),
+                            colors.danger,
+                            colors.danger,
+                        );
+                    } else if view.catalog_checking
+                        && !matches!(view.catalog_status, CatalogStatus::Ready(_))
+                    {
+                        let badge_text = i18n::tr(state, "catalog.downloading_badge");
+                        let detail_text = i18n::tr(state, "catalog.downloading_detail");
+                        draw_catalog_bar(
+                            &badge_text,
+                            &detail_text,
+                            colors.soft,
+                            Some(colors.accent),
+                            colors.accent,
+                            colors.muted,
+                        );
+                    } else {
+                        match &view.catalog_status {
+                            CatalogStatus::Ready(meta) => {
+                                let badge_text = i18n::tr_with(
+                                    state,
+                                    "catalog.version_badge",
+                                    vec![arg(&meta.game_version)],
+                                );
+                                let detail_text = if view.catalog_checking {
+                                    i18n::tr(state, "catalog.checking")
+                                } else {
+                                    i18n::tr_with(
+                                        state,
+                                        "catalog.updated",
+                                        vec![arg(catalog::format_local_timestamp(
+                                            meta.generated_at,
+                                        ))],
+                                    )
+                                };
+                                draw_catalog_bar(
+                                    &badge_text,
+                                    &detail_text,
+                                    colors.accent,
+                                    None,
+                                    colors.accent_text,
+                                    colors.muted,
+                                );
+                            }
+                            CatalogStatus::CatalogTooOld { .. } => {
+                                let badge_text = i18n::tr(state, "catalog.incompatible_badge");
+                                let detail_text = i18n::tr(state, "catalog.incompatible_detail");
+                                draw_catalog_bar(
+                                    &badge_text,
+                                    &detail_text,
+                                    colors.soft,
+                                    Some(colors.danger),
+                                    colors.danger,
+                                    colors.danger,
+                                );
+                            }
+                            CatalogStatus::Missing | CatalogStatus::Invalid => {
+                                let (badge_text, detail_text) =
+                                    if view.catalog_status == CatalogStatus::Missing {
+                                        (
+                                            i18n::tr(state, "catalog.missing_badge"),
+                                            i18n::tr(state, "catalog.missing_detail"),
+                                        )
+                                    } else {
+                                        (
+                                            i18n::tr(state, "catalog.invalid_badge"),
+                                            i18n::tr(state, "catalog.invalid_detail"),
+                                        )
+                                    };
+                                draw_catalog_bar(
+                                    &badge_text,
+                                    &detail_text,
+                                    colors.soft,
+                                    Some(colors.danger),
+                                    colors.danger,
+                                    colors.danger,
+                                );
+                            }
+                            CatalogStatus::ExeTooOld(_) => {}
                         }
                     }
 
@@ -871,7 +962,11 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                             let category = if view.phase == Phase::Stopping {
                                 i18n::tr(state, "scan.finishing")
                             } else if view.category.is_empty() {
-                                i18n::tr(state, "scan.preparing")
+                                if view.stage == Stage::DownloadingCatalog {
+                                    i18n::tr(state, "scan.stage.downloading_catalog")
+                                } else {
+                                    i18n::tr(state, "scan.preparing")
+                                }
                             } else {
                                 view.category.clone()
                             };

@@ -2,7 +2,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::core::AppState;
 use crate::core::i18n::{self, Language};
-use crate::features::scan::Phase;
+use crate::features::scan::{Phase, catalog::CatalogStatus};
 use crate::ui::drawing::rect_f;
 use crate::ui::main_window::Page;
 
@@ -19,6 +19,7 @@ pub struct Layout {
     pub inner_scroll: bool,
     pub divider_y: f32,
     pub catalog_bar: D2D_RECT_F,
+    pub header_action: D2D_RECT_F,
     pub settings: D2D_RECT_F,
     pub card: D2D_RECT_F,
     pub mode_track: D2D_RECT_F,
@@ -41,6 +42,7 @@ pub struct Layout {
     pub stop_key: D2D_RECT_F,
     pub hotkey_status: D2D_RECT_F,
     pub debug_diagnostics: D2D_RECT_F,
+    pub catalog_refresh: D2D_RECT_F,
     pub summary: D2D_RECT_F,
     pub footer: D2D_RECT_F,
     pub notice: D2D_RECT_F,
@@ -86,7 +88,21 @@ fn measure(
     let chinese = i18n::current(state) == Language::ZhCn;
     let settings_width = if chinese { 72.0 } else { 96.0 };
     result.settings = rect_f(width - 24.0 - settings_width, 8.0, width - 24.0, 40.0);
-    result.catalog_bar = rect_f(24.0, 12.0, result.settings.left - 12.0, 36.0);
+    let show_download = view.page != Page::Settings
+        && !view.catalog_checking
+        && matches!(
+            view.catalog_status,
+            CatalogStatus::Missing | CatalogStatus::Invalid | CatalogStatus::CatalogTooOld { .. }
+        );
+    let catalog_bar_right = if view.exe_update_required.is_some() || show_download {
+        let action_w = if chinese { 92.0 } else { 104.0 };
+        let action_r = result.settings.left - 6.0;
+        result.header_action = rect_f(action_r - action_w, 8.0, action_r, 40.0);
+        result.header_action.left - 10.0
+    } else {
+        result.settings.left - 12.0
+    };
+    result.catalog_bar = rect_f(24.0, 12.0, catalog_bar_right, 36.0);
 
     let left = 44.0;
     let right = width - 44.0;
@@ -127,21 +143,23 @@ fn measure(
     result.scroll_viewport = rect_f(0.0, HEADER_BOTTOM, width, result.body_bottom);
 
     if view.page == Page::Settings {
-        result.heading = next_row(&mut cursor, left, right, 26.0, 14.0);
-        result.theme = next_row(&mut cursor, left, right, 46.0, 8.0);
-        result.language = next_row(&mut cursor, left, right, 46.0, 8.0);
+        cursor = CARD_TOP + 16.0;
+        result.heading = next_row(&mut cursor, left, right, 24.0, 10.0);
+        result.theme = next_row(&mut cursor, left, right, 44.0, 6.0);
+        result.language = next_row(&mut cursor, left, right, 44.0, 6.0);
         result.stop_key = next_row(
             &mut cursor,
             left,
             right,
-            46.0,
-            if view.hotkey_available { 8.0 } else { 4.0 },
+            44.0,
+            if view.hotkey_available { 6.0 } else { 4.0 },
         );
         if !view.hotkey_available {
-            result.hotkey_status = next_row(&mut cursor, left, right, 36.0, 8.0);
+            result.hotkey_status = next_row(&mut cursor, left, right, 32.0, 6.0);
         }
-        result.debug_diagnostics = next_row(&mut cursor, left, right, 54.0, 0.0);
-        card_bottom = cursor + 20.0;
+        result.debug_diagnostics = next_row(&mut cursor, left, right, 52.0, 6.0);
+        result.catalog_refresh = next_row(&mut cursor, left, right, 52.0, 0.0);
+        card_bottom = cursor + 16.0;
         result.content_height = card_bottom;
     } else if view.page == Page::Details {
         result.inner_scroll = true;

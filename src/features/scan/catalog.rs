@@ -1,7 +1,9 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
@@ -11,9 +13,10 @@ use crate::utils::string::path_utf8;
 use crate::vision::BgrImage;
 
 const MAGIC: &[u8; 4] = b"N5CM";
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
 const FLAG_ZLIB: u16 = 1;
-const HEADER_FIXED_LEN: usize = 21;
+const HEADER_PREFIX_LEN: usize = 20;
+const HEADER_FIXED_LEN: usize = 33;
 const MAX_GAME_VERSION_LEN: usize = 64;
 
 /// Reference-space coordinate mapping scaled uniformly to the shorter axis (1920x1080 base).
@@ -96,18 +99,119 @@ pub struct SuitEntry {
     pub comps: Vec<SuitComponent>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AppVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+}
+
+impl AppVersion {
+    #[cfg(test)]
+    pub const ZERO: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 0,
+    };
+
+    #[cfg(test)]
+    pub const fn new(major: u16, minor: u16, patch: u16) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    pub const fn is_unbounded(self) -> bool {
+        self.major == 0 && self.minor == 0 && self.patch == 0
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+        Self {
+            major: u16::from_le_bytes([bytes[0], bytes[1]]),
+            minor: u16::from_le_bytes([bytes[2], bytes[3]]),
+            patch: u16::from_le_bytes([bytes[4], bytes[5]]),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn to_le_bytes(self) -> [u8; 6] {
+        let a = self.major.to_le_bytes();
+        let b = self.minor.to_le_bytes();
+        let c = self.patch.to_le_bytes();
+        [a[0], a[1], b[0], b[1], c[0], c[1]]
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.trim().split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+
+    pub fn current() -> Self {
+        Self::parse(env!("COUNTING_MOMO_VERSION"))
+            .expect("build.rs validates COUNTING_MOMO_VERSION as X.Y.Z")
+    }
+}
+
+impl fmt::Display for AppVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExeUpdateRequirement {
+    pub min_version: AppVersion,
+    pub game_version: String,
+}
+
+impl ExeUpdateRequirement {
+    pub fn is_satisfied_by(&self, current: AppVersion) -> bool {
+        !self.min_version.is_unbounded() && current >= self.min_version
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogMetadata {
     pub game_version: String,
     pub generated_at: u64,
+    pub min_exe_version: AppVersion,
+    pub max_exe_version: AppVersion,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CatalogStatus {
     Ready(CatalogMetadata),
+    ExeTooOld(ExeUpdateRequirement),
+    CatalogTooOld {
+        max_version: AppVersion,
+        game_version: String,
+    },
     #[default]
     Missing,
     Invalid,
+}
+
+#[derive(Debug, Clone)]
+pub enum CatalogValidation {
+    Valid(CatalogMetadata),
+    ExeTooOld(ExeUpdateRequirement),
+    CatalogTooOld {
+        max_version: AppVersion,
+        game_version: String,
+    },
+    Invalid(Error),
 }
 
 #[derive(Debug, Clone)]
@@ -192,10 +296,14 @@ pub fn rejuv_category_key(minor: u16) -> &'static str {
     }
 }
 
-pub fn resolve_catalog_path() -> Result<PathBuf, Error> {
-    let path = file::executable_directory()?
+pub fn catalog_path() -> Result<PathBuf, Error> {
+    Ok(file::executable_directory()?
         .join("data")
-        .join("catalog.bin");
+        .join("catalog.bin"))
+}
+
+pub fn resolve_catalog_path() -> Result<PathBuf, Error> {
+    let path = catalog_path()?;
     if path.is_file() {
         return Ok(path);
     }
@@ -224,6 +332,10 @@ pub fn inspect_metadata() -> CatalogStatus {
 }
 
 pub fn inspect_metadata_from_path(path: &Path) -> CatalogStatus {
+    inspect_metadata_for_version(path, AppVersion::current())
+}
+
+pub fn inspect_metadata_for_version(path: &Path, current_exe: AppVersion) -> CatalogStatus {
     let Ok(mut file) = File::open(path) else {
         return CatalogStatus::Missing;
     };
@@ -236,9 +348,17 @@ pub fn inspect_metadata_from_path(path: &Path) -> CatalogStatus {
             Err(_) => return CatalogStatus::Invalid,
         }
     }
-    match parse_header(&buf[..read]) {
+    match parse_header_for_version(&buf[..read], current_exe) {
         Ok(header) => CatalogStatus::Ready(header.meta),
-        Err(_) => CatalogStatus::Invalid,
+        Err(HeaderError::ExeTooOld(req)) => CatalogStatus::ExeTooOld(req),
+        Err(HeaderError::CatalogTooOld {
+            max_version,
+            game_version,
+        }) => CatalogStatus::CatalogTooOld {
+            max_version,
+            game_version,
+        },
+        Err(HeaderError::Invalid(_)) => CatalogStatus::Invalid,
     }
 }
 
@@ -299,42 +419,119 @@ struct CatalogHeader {
     payload_offset: usize,
 }
 
-fn parse_header(bytes: &[u8]) -> Result<CatalogHeader, Error> {
-    if bytes.len() < HEADER_FIXED_LEN || &bytes[0..4] != MAGIC {
-        return Err(error("error.catalog.invalid"));
+enum HeaderError {
+    ExeTooOld(ExeUpdateRequirement),
+    CatalogTooOld {
+        max_version: AppVersion,
+        game_version: String,
+    },
+    Invalid(Error),
+}
+
+pub fn exe_too_old_error(req: &ExeUpdateRequirement, current_exe: AppVersion) -> Error {
+    if req.min_version.is_unbounded() {
+        error_with("error.catalog.exe_too_old_generic", vec![arg(current_exe)])
+    } else {
+        error_with(
+            "error.catalog.exe_too_old",
+            vec![arg(req.min_version), arg(current_exe)],
+        )
+    }
+}
+
+pub fn catalog_too_old_error(max_version: AppVersion, current_exe: AppVersion) -> Error {
+    error_with(
+        "error.catalog.catalog_too_old",
+        vec![arg(max_version), arg(current_exe)],
+    )
+}
+
+impl HeaderError {
+    fn into_error(self, current_exe: AppVersion) -> Error {
+        match self {
+            HeaderError::ExeTooOld(req) => exe_too_old_error(&req, current_exe),
+            HeaderError::CatalogTooOld { max_version, .. } => {
+                catalog_too_old_error(max_version, current_exe)
+            }
+            HeaderError::Invalid(err) => err,
+        }
+    }
+}
+
+fn parse_header_for_version(
+    bytes: &[u8],
+    current_exe: AppVersion,
+) -> Result<CatalogHeader, HeaderError> {
+    if bytes.len() < HEADER_PREFIX_LEN || &bytes[0..4] != MAGIC {
+        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    let raw_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    if version != FORMAT_VERSION {
-        return Err(with_detail(
+    if version < FORMAT_VERSION {
+        return Err(HeaderError::Invalid(with_detail(
             error("error.catalog.invalid"),
             format!("unsupported version {version}"),
-        ));
+        )));
     }
 
-    let generated_at = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
-    let ver_len = bytes[20] as usize;
+    // Bytes 0..20 form the stable version-negotiation prefix across v2+ formats.
+    let min_exe_version = AppVersion::from_le_bytes(&bytes[8..14]);
+    let max_exe_version = AppVersion::from_le_bytes(&bytes[14..20]);
+    if version > FORMAT_VERSION {
+        return Err(HeaderError::ExeTooOld(ExeUpdateRequirement {
+            min_version: min_exe_version,
+            game_version: String::new(),
+        }));
+    }
+
+    if bytes.len() < HEADER_FIXED_LEN {
+        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+    }
+    if !min_exe_version.is_unbounded()
+        && !max_exe_version.is_unbounded()
+        && min_exe_version > max_exe_version
+    {
+        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+    }
+
+    let raw_len = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    let generated_at = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    let ver_len = bytes[32] as usize;
     let payload_offset = HEADER_FIXED_LEN + ver_len;
     if generated_at == 0
         || ver_len == 0
         || ver_len > MAX_GAME_VERSION_LEN
         || payload_offset > bytes.len()
     {
-        return Err(error("error.catalog.invalid"));
+        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
     }
 
     let game_version = std::str::from_utf8(&bytes[HEADER_FIXED_LEN..payload_offset])
-        .map_err(|_| error("error.catalog.invalid"))?
+        .map_err(|_| HeaderError::Invalid(error("error.catalog.invalid")))?
         .trim();
     if game_version.is_empty() {
-        return Err(error("error.catalog.invalid"));
+        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+    }
+
+    if !min_exe_version.is_unbounded() && current_exe < min_exe_version {
+        return Err(HeaderError::ExeTooOld(ExeUpdateRequirement {
+            min_version: min_exe_version,
+            game_version: game_version.to_string(),
+        }));
+    }
+    if !max_exe_version.is_unbounded() && current_exe > max_exe_version {
+        return Err(HeaderError::CatalogTooOld {
+            max_version: max_exe_version,
+            game_version: game_version.to_string(),
+        });
     }
 
     Ok(CatalogHeader {
         meta: CatalogMetadata {
             game_version: game_version.to_string(),
             generated_at,
+            min_exe_version,
+            max_exe_version,
         },
         flags,
         raw_len,
@@ -377,25 +574,59 @@ impl<'a> Reader<'a> {
 }
 
 pub fn parse_catalog(bytes: &[u8]) -> Result<ScanCatalog, Error> {
-    let header = parse_header(bytes)?;
+    let current = AppVersion::current();
+    parse_catalog_for_version(bytes, current).map_err(|err| err.into_error(current))
+}
+
+pub fn validate_catalog_bytes_for_version(
+    bytes: &[u8],
+    current_exe: AppVersion,
+) -> CatalogValidation {
+    match parse_catalog_for_version(bytes, current_exe) {
+        Ok(cat) => CatalogValidation::Valid(cat.meta),
+        Err(HeaderError::ExeTooOld(req)) => CatalogValidation::ExeTooOld(req),
+        Err(HeaderError::CatalogTooOld {
+            max_version,
+            game_version,
+        }) => CatalogValidation::CatalogTooOld {
+            max_version,
+            game_version,
+        },
+        Err(HeaderError::Invalid(err)) => CatalogValidation::Invalid(err),
+    }
+}
+
+fn parse_catalog_for_version(
+    bytes: &[u8],
+    current_exe: AppVersion,
+) -> Result<ScanCatalog, HeaderError> {
+    let header = parse_header_for_version(bytes, current_exe)?;
     let encoded = &bytes[header.payload_offset..];
 
     let payload_owned;
     let payload: &[u8] = if (header.flags & FLAG_ZLIB) != 0 {
-        payload_owned = miniz_oxide::inflate::decompress_to_vec_zlib(encoded)
-            .map_err(|err| with_detail(error("error.catalog.invalid"), format!("{err:?}")))?;
+        payload_owned = miniz_oxide::inflate::decompress_to_vec_zlib(encoded).map_err(|err| {
+            HeaderError::Invalid(with_detail(
+                error("error.catalog.invalid"),
+                format!("{err:?}"),
+            ))
+        })?;
         &payload_owned
     } else {
         encoded
     };
 
     if payload.len() != header.raw_len {
-        return Err(with_detail(
+        return Err(HeaderError::Invalid(with_detail(
             error("error.catalog.invalid"),
             format!("length mismatch: {} != {}", payload.len(), header.raw_len),
-        ));
+        )));
     }
 
+    parse_payload(payload, header.meta).map_err(HeaderError::Invalid)
+}
+
+fn parse_payload(payload: &[u8], meta: CatalogMetadata) -> Result<ScanCatalog, Error> {
     let mut r = Reader::new(payload);
     let icon_sz = r.u8()? as usize;
     let suit_w = r.u8()? as usize;
@@ -527,7 +758,7 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<ScanCatalog, Error> {
     }
 
     Ok(ScanCatalog {
-        meta: header.meta,
+        meta,
         icon_sz,
         suit_w,
         suit_h,
@@ -2490,7 +2721,7 @@ pub fn refine_grid_phase(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -2503,6 +2734,7 @@ mod tests {
         let cat = load_from_path(&path).expect("load data/catalog.bin");
         assert!(!cat.meta.game_version.is_empty());
         assert!(cat.meta.generated_at > 0);
+        assert!(cat.meta.min_exe_version <= AppVersion::current());
         assert_eq!(
             inspect_metadata_from_path(&path),
             CatalogStatus::Ready(cat.meta.clone())
@@ -2522,8 +2754,14 @@ mod tests {
         assert!(cat.icon_pool.len() >= 4000);
     }
 
-    #[test]
-    fn parses_valid_zlib_catalog_roundtrip() {
+    #[cfg(test)]
+    pub(crate) fn build_synthetic_catalog(
+        format_version: u16,
+        min_exe: AppVersion,
+        max_exe: AppVersion,
+        game_version: &str,
+        generated_at: u64,
+    ) -> Vec<u8> {
         let mut raw = Vec::new();
         // Dimensions: icon_sz=4, suit_w=2, suit_h=3, digit_w=2, digit_h=2, q_w=2, q_h=2
         raw.extend_from_slice(&[4, 2, 3, 2, 2, 2, 2]);
@@ -2553,22 +2791,37 @@ mod tests {
         raw.extend_from_slice(&[200u8; 4 * 4 * 4]);
 
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
-        let game_version = b"3.0.1";
-        let generated_at: u64 = 1_796_701_500;
-        let mut bytes =
-            Vec::with_capacity(HEADER_FIXED_LEN + game_version.len() + compressed.len());
+        let ver_bytes = game_version.as_bytes();
+        let mut bytes = Vec::with_capacity(HEADER_FIXED_LEN + ver_bytes.len() + compressed.len());
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&format_version.to_le_bytes());
         bytes.extend_from_slice(&FLAG_ZLIB.to_le_bytes());
+        bytes.extend_from_slice(&min_exe.to_le_bytes());
+        bytes.extend_from_slice(&max_exe.to_le_bytes());
         bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&generated_at.to_le_bytes());
-        bytes.push(game_version.len() as u8);
-        bytes.extend_from_slice(game_version);
+        bytes.push(ver_bytes.len() as u8);
+        bytes.extend_from_slice(ver_bytes);
         bytes.extend_from_slice(&compressed);
+        bytes
+    }
+
+    #[test]
+    fn parses_valid_zlib_catalog_roundtrip() {
+        let generated_at: u64 = 1_796_701_500;
+        let bytes = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 3, 0),
+            AppVersion::ZERO,
+            "3.0.1",
+            generated_at,
+        );
 
         let cat = parse_catalog(&bytes).expect("parse synthetic catalog");
         assert_eq!(cat.meta.game_version, "3.0.1");
         assert_eq!(cat.meta.generated_at, generated_at);
+        assert_eq!(cat.meta.min_exe_version, AppVersion::new(0, 3, 0));
+        assert_eq!(cat.meta.max_exe_version, AppVersion::ZERO);
         assert_eq!(cat.icon_sz, 4);
         assert_eq!(cat.rejuv_categories.len(), 1);
         assert_eq!(cat.rejuv_categories[0].minor, 210);
@@ -2580,26 +2833,128 @@ mod tests {
     }
 
     #[test]
+    fn enforces_exe_version_range_and_format_version() {
+        let v_current = AppVersion::new(0, 3, 0);
+
+        // Inclusive bounds match.
+        let exact = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 3, 0),
+            AppVersion::new(0, 3, 0),
+            "3.0.1",
+            1_796_701_500,
+        );
+        assert!(matches!(
+            validate_catalog_bytes_for_version(&exact, v_current),
+            CatalogValidation::Valid(_)
+        ));
+
+        // Current exe below min_exe_version -> ExeTooOld.
+        let newer = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 4, 0),
+            AppVersion::ZERO,
+            "3.1.0",
+            1_796_701_500,
+        );
+        match validate_catalog_bytes_for_version(&newer, v_current) {
+            CatalogValidation::ExeTooOld(req) => {
+                assert_eq!(req.min_version, AppVersion::new(0, 4, 0));
+                assert_eq!(req.game_version, "3.1.0");
+            }
+            other => panic!("expected ExeTooOld, got {other:?}"),
+        }
+
+        // Current exe above max_exe_version -> CatalogTooOld.
+        let capped = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 2, 0),
+            AppVersion::new(0, 2, 9),
+            "2.9.0",
+            1_796_701_500,
+        );
+        match validate_catalog_bytes_for_version(&capped, v_current) {
+            CatalogValidation::CatalogTooOld {
+                max_version,
+                game_version,
+            } => {
+                assert_eq!(max_version, AppVersion::new(0, 2, 9));
+                assert_eq!(game_version, "2.9.0");
+            }
+            other => panic!("expected CatalogTooOld, got {other:?}"),
+        }
+
+        // Future format version (v3) -> ExeTooOld using prefix min_exe_version.
+        let future_fmt = build_synthetic_catalog(
+            FORMAT_VERSION + 1,
+            AppVersion::new(0, 5, 0),
+            AppVersion::ZERO,
+            "4.0.0",
+            1_796_701_500,
+        );
+        match validate_catalog_bytes_for_version(&future_fmt, v_current) {
+            CatalogValidation::ExeTooOld(req) => {
+                assert_eq!(req.min_version, AppVersion::new(0, 5, 0));
+            }
+            other => panic!("expected ExeTooOld for future format, got {other:?}"),
+        }
+
+        // Old format version (v1) -> Invalid (no backwards compatibility).
+        let legacy_v1 = build_synthetic_catalog(
+            1,
+            AppVersion::new(0, 3, 0),
+            AppVersion::ZERO,
+            "3.0.1",
+            1_796_701_500,
+        );
+        assert!(matches!(
+            validate_catalog_bytes_for_version(&legacy_v1, v_current),
+            CatalogValidation::Invalid(_)
+        ));
+
+        // Inverted range (min > max) -> Invalid.
+        let inverted = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 5, 0),
+            AppVersion::new(0, 4, 0),
+            "3.0.1",
+            1_796_701_500,
+        );
+        assert!(matches!(
+            validate_catalog_bytes_for_version(&inverted, v_current),
+            CatalogValidation::Invalid(_)
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_catalog_header() {
-        assert!(parse_catalog(b"NOPE01234567890123456789").is_err());
+        assert!(parse_catalog(b"NOPE012345678901234567890123456789").is_err());
+        // Legacy v1 header (21 + 5 bytes) must be rejected.
         assert!(
             parse_catalog(
-                b"CMCT\x01\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x053.0.1"
+                b"N5CM\x01\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x053.0.1"
             )
             .is_err()
         );
-        assert!(
-            parse_catalog(
-                b"N5CM\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x053.0.1"
-            )
-            .is_err()
+        // Zero generated_at.
+        let mut zero_ts = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 3, 0),
+            AppVersion::ZERO,
+            "3.0.1",
+            1,
         );
-        assert!(
-            parse_catalog(
-                b"N5CM\x01\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
-            )
-            .is_err()
+        zero_ts[24..32].fill(0);
+        assert!(parse_catalog(&zero_ts).is_err());
+        // Empty game version.
+        let empty_ver = build_synthetic_catalog(
+            FORMAT_VERSION,
+            AppVersion::new(0, 3, 0),
+            AppVersion::ZERO,
+            "",
+            1,
         );
+        assert!(parse_catalog(&empty_ver).is_err());
     }
 
     #[test]

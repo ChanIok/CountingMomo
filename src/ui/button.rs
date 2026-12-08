@@ -38,6 +38,8 @@ pub enum Action {
     View,
     StopKey,
     DebugDiagnostics,
+    RefreshCatalog,
+    OpenReleases,
     SelectMode(ScanMode),
 }
 
@@ -456,44 +458,98 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                     );
                 }
             } else if spec.accessory == Accessory::Value {
-                let split = (width * 0.48).round();
-                drawing::text_single_line(
-                    app,
-                    target,
-                    &spec.label,
-                    rect_f(16.0, 0.0, split, height),
-                    14.0,
-                    foreground,
-                    Alignment::Leading,
-                    DEFAULT_FONT,
-                );
                 let val_color = if spec.selected && !colors.high_contrast {
                     colors.accent
                 } else {
                     colors.muted
                 };
-                if spec.selected {
-                    drawing::text_single_line_semibold(
-                        app,
-                        target,
-                        &spec.value,
-                        rect_f(split, 0.0, width - 16.0, height),
-                        13.5,
-                        val_color,
-                        Alignment::Trailing,
-                        DEFAULT_FONT,
-                    );
-                } else {
+                if spec.subtitle.is_empty() {
+                    let split = (width * 0.48).round();
                     drawing::text_single_line(
                         app,
                         target,
-                        &spec.value,
-                        rect_f(split, 0.0, width - 16.0, height),
-                        13.5,
-                        val_color,
-                        Alignment::Trailing,
+                        &spec.label,
+                        rect_f(16.0, 0.0, split, height),
+                        14.0,
+                        foreground,
+                        Alignment::Leading,
                         DEFAULT_FONT,
                     );
+                    if spec.selected {
+                        drawing::text_single_line_semibold(
+                            app,
+                            target,
+                            &spec.value,
+                            rect_f(split, 0.0, width - 16.0, height),
+                            13.5,
+                            val_color,
+                            Alignment::Trailing,
+                            DEFAULT_FONT,
+                        );
+                    } else {
+                        drawing::text_single_line(
+                            app,
+                            target,
+                            &spec.value,
+                            rect_f(split, 0.0, width - 16.0, height),
+                            13.5,
+                            val_color,
+                            Alignment::Trailing,
+                            DEFAULT_FONT,
+                        );
+                    }
+                } else {
+                    let val_w = drawing::measure_text_width(
+                        app,
+                        &spec.value,
+                        13.5,
+                        spec.selected,
+                        DEFAULT_FONT,
+                    );
+                    let text_right = (width - 16.0 - val_w - 14.0).max(width * 0.45);
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(16.0, 6.0, text_right, 27.0),
+                        14.0,
+                        foreground,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.subtitle,
+                        rect_f(16.0, 26.0, text_right, height - 6.0),
+                        12.0,
+                        colors.muted,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                    if spec.selected {
+                        drawing::text_single_line_semibold(
+                            app,
+                            target,
+                            &spec.value,
+                            rect_f(text_right + 8.0, 0.0, width - 16.0, height),
+                            13.5,
+                            val_color,
+                            Alignment::Trailing,
+                            DEFAULT_FONT,
+                        );
+                    } else {
+                        drawing::text_single_line(
+                            app,
+                            target,
+                            &spec.value,
+                            rect_f(text_right + 8.0, 0.0, width - 16.0, height),
+                            13.5,
+                            val_color,
+                            Alignment::Trailing,
+                            DEFAULT_FONT,
+                        );
+                    }
                 }
             } else if !spec.icon.is_empty() {
                 drawing::text(

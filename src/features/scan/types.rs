@@ -131,6 +131,7 @@ pub enum Phase {
 pub enum Stage {
     #[default]
     Preparing,
+    DownloadingCatalog,
     AdjustingWindow,
     WaitingForeground,
     WaitingLayout,

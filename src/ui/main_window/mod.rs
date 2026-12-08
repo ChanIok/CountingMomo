@@ -43,7 +43,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::core::i18n::{self, Language};
 use crate::core::{AppState, Error, arg, error, error_with, with_detail};
-use crate::features::{result, scan, settings, window};
+use crate::features::{catalog_update, result, scan, settings, window};
 use crate::ui::backdrop;
 use crate::ui::button::{self, Action};
 use crate::ui::composition;
@@ -56,6 +56,7 @@ pub const CLASS_NAME: PCWSTR = w!("CountingMomoMainWindow");
 pub const SCAN_UPDATE: u32 = WM_APP + 1;
 pub const THEME_UPDATE: u32 = WM_APP + 2;
 pub const ACTIVATE_INSTANCE: u32 = WM_APP + 3;
+pub const CATALOG_UPDATE: u32 = WM_APP + 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -71,6 +72,7 @@ pub struct View {
     pub mode: scan::ScanMode,
     pub result_mode: scan::ScanMode,
     pub phase: scan::Phase,
+    pub stage: scan::Stage,
     pub category: String,
     pub message: String,
     pub notice: String,
@@ -97,6 +99,10 @@ pub struct View {
     pub copied: bool,
     pub game_running: bool,
     pub catalog_status: scan::catalog::CatalogStatus,
+    pub catalog_checking: bool,
+    pub catalog_status_note: String,
+    pub catalog_action_label: String,
+    pub exe_update_required: Option<scan::catalog::ExeUpdateRequirement>,
 }
 
 pub struct State {
@@ -272,6 +278,7 @@ fn build_view(state: &AppState) -> View {
     let mw = state.main_window.borrow();
     let scan = state.scan.borrow();
     let settings = state.settings.borrow();
+    let updater = state.catalog_update.borrow();
     let res = state.result.borrow();
     let game_running = state
         .window
@@ -282,12 +289,82 @@ fn build_view(state: &AppState) -> View {
     let stop_key = settings.values.stop_key;
     let stop_key_text = format!("F{stop_key}");
     let mode_outcome = res.get(scan.mode);
+    let exe_update_required = match &mw.catalog_status {
+        scan::catalog::CatalogStatus::ExeTooOld(req) => Some(req.clone()),
+        _ => updater.pending_exe_update.clone(),
+    };
+    let catalog_action_label = if updater.checking {
+        i18n::tr(state, "settings.catalog_checking")
+    } else if matches!(
+        mw.catalog_status,
+        scan::catalog::CatalogStatus::Missing
+            | scan::catalog::CatalogStatus::Invalid
+            | scan::catalog::CatalogStatus::CatalogTooOld { .. }
+    ) {
+        i18n::tr(state, "settings.catalog_download")
+    } else {
+        i18n::tr(state, "settings.catalog_check")
+    };
+    let catalog_status_note = if updater.checking {
+        if matches!(mw.catalog_status, scan::catalog::CatalogStatus::Ready(_)) {
+            i18n::tr(state, "catalog.checking")
+        } else {
+            i18n::tr(state, "catalog.downloading_detail")
+        }
+    } else if let Some(req) = &exe_update_required {
+        if req.min_version.is_unbounded() {
+            i18n::tr(state, "catalog.exe_too_old_detail_generic")
+        } else {
+            i18n::tr_with(
+                state,
+                "catalog.exe_too_old_detail",
+                vec![arg(req.min_version)],
+            )
+        }
+    } else {
+        match &updater.feedback {
+            catalog_update::Feedback::UpToDate { game_version } if !game_version.is_empty() => {
+                i18n::tr_with(state, "catalog.up_to_date", vec![arg(game_version)])
+            }
+            catalog_update::Feedback::Updated { game_version } => {
+                i18n::tr_with(state, "catalog.updated_notice", vec![arg(game_version)])
+            }
+            catalog_update::Feedback::Failed(err) => {
+                let reason = if !err.detail.is_empty() {
+                    err.detail.clone()
+                } else {
+                    i18n::text_message(i18n::current(state), &err.message)
+                };
+                i18n::tr_with(state, "catalog.update_failed_status", vec![arg(reason)])
+            }
+            catalog_update::Feedback::CatalogTooOld { .. } => {
+                i18n::tr(state, "catalog.incompatible_detail")
+            }
+            _ => match &mw.catalog_status {
+                scan::catalog::CatalogStatus::Ready(meta) => i18n::tr_with(
+                    state,
+                    "settings.catalog_ready",
+                    vec![
+                        arg(&meta.game_version),
+                        arg(scan::catalog::format_local_timestamp(meta.generated_at)),
+                    ],
+                ),
+                scan::catalog::CatalogStatus::Missing => i18n::tr(state, "catalog.missing_detail"),
+                scan::catalog::CatalogStatus::Invalid => i18n::tr(state, "catalog.invalid_detail"),
+                scan::catalog::CatalogStatus::CatalogTooOld { .. } => {
+                    i18n::tr(state, "catalog.incompatible_detail")
+                }
+                scan::catalog::CatalogStatus::ExeTooOld(_) => String::new(),
+            },
+        }
+    };
 
     let mut view = View {
         page: mw.page,
         mode: scan.mode,
         result_mode: mode_outcome.map_or(scan.mode, |last| last.mode),
         phase: scan.phase,
+        stage: scan.progress.stage,
         category: if scan.progress.category.is_empty() {
             String::new()
         } else {
@@ -342,6 +419,10 @@ fn build_view(state: &AppState) -> View {
         copied: mw.copied_mode == Some(scan.mode),
         game_running,
         catalog_status: mw.catalog_status.clone(),
+        catalog_checking: updater.checking,
+        catalog_status_note,
+        catalog_action_label,
+        exe_update_required,
     };
 
     if matches!(scan.phase, scan::Phase::Running | scan::Phase::Stopping)
@@ -470,6 +551,12 @@ fn command(state: &AppState, id: Action) {
         }
         Action::DebugDiagnostics => {
             settings::toggle_debug_diagnostics(state);
+        }
+        Action::RefreshCatalog if !scan::running(state) => {
+            catalog_update::start_force(state);
+        }
+        Action::OpenReleases => {
+            catalog_update::open_releases(state);
         }
         _ => {}
     }
@@ -686,6 +773,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 }
             } else if active_state != WA_INACTIVE && !state.main_window.borrow().closing {
                 refresh_catalog_status(state);
+                catalog_update::start_auto(state);
             }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
@@ -743,6 +831,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                                 | Action::Language
                                 | Action::StopKey
                                 | Action::DebugDiagnostics
+                                | Action::RefreshCatalog
                                 | Action::Primary
                                 | Action::SelectMode(_)
                         ) {
@@ -927,6 +1016,10 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             scan::consume_updates(state);
             LRESULT(0)
         }
+        CATALOG_UPDATE => {
+            catalog_update::consume(state);
+            LRESULT(0)
+        }
         WM_TIMER => {
             expire_feedback(state);
             let active_or_joining = scan::running(state) || state.scan.borrow().worker.is_some();
@@ -1063,6 +1156,7 @@ pub fn refresh_catalog_status(state: &AppState) {
         }
     };
     if changed {
+        state.catalog_update.borrow_mut().feedback = catalog_update::Feedback::None;
         refresh(state);
     }
 }
@@ -1143,7 +1237,10 @@ pub fn refresh(state: &AppState) {
                 || mw.view.diagnostic != next.diagnostic
                 || mw.view.warning.is_empty() != next.warning.is_empty()
                 || mw.view.summary_count != next.summary_count
-                || mw.view.language_label != next.language_label;
+                || mw.view.language_label != next.language_label
+                || mw.view.exe_update_required.is_some() != next.exe_update_required.is_some()
+                || mw.view.catalog_checking != next.catalog_checking
+                || mw.view.catalog_status != next.catalog_status;
             mw.view = next;
             mw.redraw = true;
         }
@@ -1481,11 +1578,21 @@ mod tests {
         assert_eq!(state.main_window.borrow().view.total, 4214);
         assert_eq!(state.main_window.borrow().view.owned, 500);
 
-        // Verify Ready catalog badge renders cleanly in both locales.
+        // Verify Ready catalog badge and ExeTooOld header state render cleanly in both locales.
         state.main_window.borrow_mut().catalog_status =
             scan::catalog::CatalogStatus::Ready(scan::catalog::CatalogMetadata {
                 game_version: "3.0.1".to_string(),
                 generated_at: 1_796_701_500,
+                ..Default::default()
+            });
+        refresh(&state);
+        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!state.main_window.borrow().graphics_failed);
+
+        state.catalog_update.borrow_mut().pending_exe_update =
+            Some(scan::catalog::ExeUpdateRequirement {
+                min_version: scan::catalog::AppVersion::new(0, 4, 0),
+                game_version: "3.1.0".to_string(),
             });
         refresh(&state);
         unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };

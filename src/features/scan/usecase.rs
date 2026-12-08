@@ -5,10 +5,11 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWNORMAL, ShowWi
 use windows::core::{PCWSTR, w};
 
 use crate::core::{AppState, Error, error};
+use crate::features::catalog_update;
 use crate::features::scan::control;
 use crate::features::scan::job;
 use crate::features::scan::state::Request;
-use crate::features::scan::types::{Phase, Progress};
+use crate::features::scan::types::{Phase, Progress, ScanMode};
 use crate::features::window;
 use crate::ui::{button, composition, main_window, status_window};
 use crate::utils::file;
@@ -150,6 +151,10 @@ pub fn consume_updates(state: &AppState) {
             return;
         }
         status_window::refresh(state, true);
+        if outcome_mode != ScanMode::Compendium {
+            main_window::refresh_catalog_status(state);
+            catalog_update::sync_pending_from_disk(state);
+        }
     } else if running(state) {
         status_window::refresh(state, false);
     }

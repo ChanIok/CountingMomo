@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use crate::core::Error;
+use crate::features::catalog_update;
 use crate::features::scan::capture;
-use crate::features::scan::catalog;
+use crate::features::scan::catalog::{self, CatalogStatus};
 use crate::features::scan::control;
 use crate::features::scan::layout;
 use crate::features::scan::menu::{self, Catalog, Group, Icon};
@@ -97,8 +98,25 @@ pub fn prepare_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
 
 /// Prepare game window for Sketches / Rejuvenate modes (tall borderless vertical layout).
 pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
-    // Validate catalog before touching or activating the game window.
-    let loaded = must(&ctx.control, catalog::load())?;
+    // Load or automatically download catalog before touching or activating the game window.
+    let loaded = match catalog::load() {
+        Ok(cat) => cat,
+        Err(load_err) => match catalog::inspect_metadata() {
+            CatalogStatus::Missing
+            | CatalogStatus::Invalid
+            | CatalogStatus::CatalogTooOld { .. } => {
+                ctx.session.progress.stage = Stage::DownloadingCatalog;
+                publish_progress(ctx);
+                must(
+                    &ctx.control,
+                    catalog_update::ensure_catalog_for_scan(&ctx.control.stop),
+                )?
+            }
+            CatalogStatus::Ready(_) | CatalogStatus::ExeTooOld(_) => {
+                return Err(fail(&ctx.control, load_err));
+            }
+        },
+    };
     ctx.session.trace.log(format!(
         "catalog loaded: game={} updated={} ({})",
         loaded.meta.game_version,

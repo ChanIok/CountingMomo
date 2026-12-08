@@ -1,7 +1,7 @@
 use crate::core::app_state::AppState;
 use crate::core::message::Error;
 use crate::core::{i18n, startup};
-use crate::features::{scan, settings, window};
+use crate::features::{catalog_update, scan, settings, window};
 use crate::ui::{composition, main_window, status_window, theme};
 
 pub fn initialize_application(
@@ -32,6 +32,7 @@ pub fn initialize_application(
     status_window::create(state)?;
     scan::check_hotkey(state);
     main_window::refresh(state);
+    catalog_update::start_auto(state);
 
     Ok(startup::Action::Run)
 }

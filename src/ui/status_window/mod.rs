@@ -447,6 +447,7 @@ pub fn hide(state: &AppState) {
 fn stage_text(state: &AppState, stage: Stage) -> String {
     let key = match stage {
         Stage::Preparing => "scan.stage.preparing",
+        Stage::DownloadingCatalog => "scan.stage.downloading_catalog",
         Stage::AdjustingWindow => "scan.stage.adjusting_window",
         Stage::WaitingForeground => "scan.stage.waiting_foreground",
         Stage::WaitingLayout => "scan.stage.waiting_layout",
