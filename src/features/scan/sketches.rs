@@ -9,9 +9,10 @@ use crate::core::{Error, error};
 use crate::features::result::ExportData;
 use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::catalog::{
-    self, CatalogItem, ScanCatalog, SuitEntry, UiTransform, detect_dress_prop, detect_scrollbar,
-    downsample_bgr_to_rgb, has_dress_card, has_suit_card, match_items, match_suit_portrait,
-    match_suit_portrait_filtered, measure_vertical_shift, region_diff_fraction, region_luma_stats,
+    self, CatalogItem, GridPhaseKind, IconBounds, ScanCatalog, SuitEntry, UiTransform,
+    detect_dress_prop, detect_dress_quality, detect_scrollbar, downsample_bgr_to_rgb,
+    has_dress_card, has_suit_card, match_items, match_suit_portrait, match_suit_portrait_filtered,
+    measure_vertical_shift, refine_grid_phase, region_diff_fraction, region_luma_stats,
     resolve_unique_matches, resolve_unique_matches_with_margins, score_all_items,
     score_make_question,
 };
@@ -70,6 +71,8 @@ const DRESS_COLS: usize = 6;
 const DRESS_ICON_DX: f64 = 62.0;
 const DRESS_ICON_DY: f64 = 51.0;
 const DRESS_ICON_SZ: f64 = 196.0;
+// Exclude outer card frame borders (col 0/23) and corner badges/embellishments from 24x24 icon ZNCC.
+const SKETCH_ICON_BOUNDS: IconBounds = IconBounds::new(2, 22, 1, 22);
 const DRESS_STRIP_DY: f64 = 130.0;
 const DRESS_STRIP_H: f64 = 170.0;
 // List edge fade dims roughly the top/bottom 7.5% of the visible grid height.
@@ -77,6 +80,7 @@ const MASK_UV_FRACTION: f64 = 0.075;
 // Card existence is verified by `has_dress_card`, so thin accessories with lower full-box ZNCC resolve cleanly.
 const DRESS_MATCH_THRESHOLD: f64 = 0.15;
 const DRESS_PROP_MISMATCH_PENALTY: f64 = 0.25;
+const DRESS_QUALITY_MISMATCH_PENALTY: f64 = 0.10;
 const DRESS_LOW_CONF_SCORE: f64 = 0.28;
 const DRESS_LOW_CONF_MARGIN: f64 = 0.02;
 const COMP_MATCH_THRESHOLD: f64 = 0.15;
@@ -266,7 +270,8 @@ fn detect_dress_pool(
         let rx = ui.px(cx + DRESS_ICON_DX);
         let cap = downsample_bgr_to_rgb(bgr, rx, ry, sz, sz, catalog.icon_sz, catalog.icon_sz);
         for (idx, kind) in kinds.iter().enumerate() {
-            if let Some(m) = match_items(&cap, kind.items(catalog), catalog, catalog.icon_sz, 0.0)
+            if let Some(m) =
+                match_items(&cap, kind.items(catalog), catalog, SKETCH_ICON_BOUNDS, 0.0)
                 && m.margin >= 0.05
             {
                 kind_best[idx] = kind_best[idx].max(m.score);
@@ -602,7 +607,7 @@ fn inspect_suit_components(
                 .collect();
             let score_vecs: Vec<Vec<f64>> = observed_icons
                 .iter()
-                .map(|ic| score_all_items(ic, &comp_items, catalog, catalog.icon_sz, 0.0))
+                .map(|ic| score_all_items(ic, &comp_items, catalog, SKETCH_ICON_BOUNDS, 0.0))
                 .collect();
             for (id, _) in resolve_unique_matches(&score_vecs, &comp_items, COMP_MATCH_THRESHOLD)
                 .into_iter()
@@ -624,7 +629,7 @@ fn inspect_suit_components(
             .collect();
         let score_vecs: Vec<Vec<f64>> = frame1_icons
             .iter()
-            .map(|ic| score_all_items(ic, &comp_items, catalog, catalog.icon_sz, 0.0))
+            .map(|ic| score_all_items(ic, &comp_items, catalog, SKETCH_ICON_BOUNDS, 0.0))
             .collect();
         for (id, _) in resolve_unique_matches(&score_vecs, &comp_items, COMP_MATCH_THRESHOLD)
             .into_iter()
@@ -977,10 +982,10 @@ fn inspect_suit_list_page(
                     None
                 }
             });
-            if matched.is_none() {
+            let unmasked = ry >= top_unmasked && ry + 390.0 <= readable_bottom;
+            if matched.is_none() && unmasked {
                 unresolved_cards += 1;
             }
-            let unmasked = ry >= top_unmasked && ry + 390.0 <= readable_bottom;
             let done = unmasked && is_suit_card_done(bgr, ui, cx, ry);
             cards.push(ScannedSuitCard {
                 col,
@@ -1030,7 +1035,7 @@ fn align_suit_start_row(
         return (estimated_start, 0);
     }
 
-    let search_lo = estimated_start.saturating_sub(10);
+    let search_lo = estimated_start.saturating_sub(24);
     let search_hi = accepted_rows_ids.len();
     let mut best_start = estimated_start;
     let mut best_matches = 0usize;
@@ -1113,7 +1118,14 @@ fn scan_suit_list_tab(
     let bot_mask_start = view_bottom - MASK_UV_FRACTION * list_h;
     let sb_x = SUIT_SB_X + ui.center_dx;
     let sb_top = 80.0;
-    let sb_bot = ui.design_h - 60.0;
+    let sb_bot = view_bottom - 20.0;
+    let suit_grid_rect = [
+        x0,
+        SUIT_LIST_VIEW_TOP,
+        SUIT_LIST_COLS as f64 * SUIT_LIST_COL_STEP,
+        (view_bottom - SUIT_LIST_VIEW_TOP).max(100.0),
+    ];
+    let suit_row_step_px = ui.py(SUIT_LIST_ROW_STEP).round().max(32.0) as i32;
     let park_pt = ui.point(PARK_X, PARK_Y);
 
     let mut prev_frame = initial_frame;
@@ -1140,7 +1152,8 @@ fn scan_suit_list_tab(
         window::check(&ctx.control, &target, true)?;
 
         let sb = detect_scrollbar(&prev_frame.bgr, ui, sb_x, sb_top, sb_bot);
-        let readable_bottom = if sb.present && !sb.at_bottom {
+        let at_bottom = sb.at_bottom || bottom_rescanned;
+        let readable_bottom = if sb.present && !at_bottom {
             bot_mask_start
         } else {
             view_bottom
@@ -1387,6 +1400,10 @@ fn scan_suit_list_tab(
             exit_reason = "no_scrollbar";
             break;
         }
+        if bottom_rescanned {
+            exit_reason = "confirmed_at_bottom_after_rescan";
+            break;
+        }
         if sb.at_bottom {
             exit_reason = "scrollbar_at_bottom";
             break;
@@ -1436,16 +1453,16 @@ fn scan_suit_list_tab(
         let strip_h = ui.py(strip_h_design).round() as i32;
         let min_y = ui.py(SUIT_CARD_Y0).round() as i32;
 
-        let mut moved: Option<(Frame, f64, f64, i32)> = None;
+        let mut moved: Option<(Frame, f64, f64, f64, i32)> = None;
         for attempt in 0..3 {
             if attempt > 0 {
-                thread::sleep(Duration::from_millis(280));
+                thread::sleep(Duration::from_millis(240));
             }
             let scroll_pt = pick_suit_scroll_point(ctx, ui, view_bottom, &page_hover_pts, attempt)?;
-            let after_scroll = capture::source_time();
             window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, Some(park_pt))?;
-            thread::sleep(Duration::from_millis(160));
-            let Some(cand) = wait_frame(ctx, after_scroll, 2.0, true)? else {
+            let after_wheel = capture::source_time();
+            thread::sleep(Duration::from_millis(140));
+            let Some(mut cand) = wait_frame(ctx, after_wheel, 1.2, false)? else {
                 ctx.session.trace.log(format!(
                     "  {tab_key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: wait_frame timeout",
                     scroll_pt.x, scroll_pt.y
@@ -1453,52 +1470,70 @@ fn scan_suit_list_tab(
                 continue;
             };
 
-            let (mut disp_px, mut shift_score) = measure_vertical_shift(
-                &prev_frame.bgr,
-                &cand.bgr,
-                strip_x,
-                strip_y,
-                strip_w,
-                strip_h,
-                min_y,
-            );
-            if disp_px <= 3.0 || shift_score < 0.58 {
-                let anchor_y = full_row_ys
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| *row_ys.last().unwrap());
-                let fb_y = ui.py(anchor_y + 60.0).round() as i32;
-                let fb_h = ui.py(260.0).round() as i32;
-                let (fb_disp, fb_score) = measure_vertical_shift(
+            let measure_pair = |cand_bgr: &BgrImage| {
+                let mut shift = measure_vertical_shift(
                     &prev_frame.bgr,
-                    &cand.bgr,
+                    cand_bgr,
                     strip_x,
-                    fb_y,
+                    strip_y,
                     strip_w,
-                    fb_h,
-                    0,
+                    strip_h,
+                    min_y,
+                    suit_row_step_px,
                 );
-                if fb_score > shift_score && fb_disp > 3.0 {
-                    disp_px = fb_disp;
-                    shift_score = fb_score;
+                if shift.disp_px <= 3.0 || shift.score < 0.58 || shift.margin < 0.04 {
+                    let anchor_y = full_row_ys
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| *row_ys.last().unwrap());
+                    let fb_y = ui.py(anchor_y + 60.0).round() as i32;
+                    let fb_h = ui.py(260.0).round() as i32;
+                    let fb = measure_vertical_shift(
+                        &prev_frame.bgr,
+                        cand_bgr,
+                        strip_x,
+                        fb_y,
+                        strip_w,
+                        fb_h,
+                        0,
+                        suit_row_step_px,
+                    );
+                    let fb_better = fb.disp_px > 3.0
+                        && ((fb.margin >= 0.04 && shift.margin < 0.04 && fb.score >= 0.55)
+                            || fb.score > shift.score);
+                    if fb_better {
+                        shift = fb;
+                    }
+                }
+                shift
+            };
+
+            let mut shift = measure_pair(&cand.bgr);
+            if shift.disp_px <= 3.0
+                && let Some(later) = wait_frame(ctx, capture::source_time(), 0.45, false)?
+            {
+                let later_shift = measure_pair(&later.bgr);
+                if later_shift.disp_px > shift.disp_px {
+                    cand = later;
+                    shift = later_shift;
                 }
             }
 
-            if disp_px > 3.0 && shift_score >= 0.55 {
-                moved = Some((cand, disp_px, shift_score, notches));
+            if shift.disp_px > 3.0 && shift.score >= 0.55 {
+                moved = Some((cand, shift.disp_px, shift.score, shift.margin, notches));
                 break;
             }
             ctx.session.trace.log(format!(
-                "  {tab_key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: weak shift disp={disp_px:.2}px score={shift_score:.3}",
-                scroll_pt.x, scroll_pt.y
+                "  {tab_key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: weak shift disp={:.2}px score={:.3} margin={:.3}",
+                scroll_pt.x, scroll_pt.y, shift.disp_px, shift.score, shift.margin
             ));
-            if disp_px > 3.0 {
+            if shift.disp_px > 3.0 {
                 break;
             }
         }
 
-        let Some((next_frame, disp_px, shift_score, used_notches)) = moved else {
-            let latest = wait_frame(ctx, capture::source_time(), 0.8, false)?.or({
+        let Some((next_frame, disp_px, shift_score, shift_margin, used_notches)) = moved else {
+            let latest = wait_frame(ctx, capture::source_time(), 0.6, false)?.or({
                 let deadline = Instant::now() + Duration::from_secs(1);
                 capture::read_reference(&ctx.capture, deadline, &|| {
                     window::check(&ctx.control, &target, true)
@@ -1506,7 +1541,12 @@ fn scan_suit_list_tab(
             });
             let check_bgr = latest.as_ref().map(|f| &f.bgr).unwrap_or(&prev_frame.bgr);
             let check_sb = detect_scrollbar(check_bgr, ui, sb_x, sb_top, sb_bot);
-            if !check_sb.present || check_sb.at_bottom {
+            let grid_diff =
+                region_diff_fraction(&prev_frame.bgr, check_bgr, ui, suit_grid_rect, 20);
+            if !check_sb.present
+                || check_sb.at_bottom
+                || (check_sb.track_below_thumb <= 1 && grid_diff < 0.008)
+            {
                 if readable_bottom < view_bottom && !bottom_rescanned {
                     bottom_rescanned = true;
                     if let Some(frame) = latest {
@@ -1515,12 +1555,12 @@ fn scan_suit_list_tab(
                     prev_start_row = current_start_row;
                     continue;
                 }
-                exit_reason = "scrollbar_at_bottom_after_retry";
+                exit_reason = "confirmed_at_bottom_after_probe";
             } else {
                 exit_reason = "scroll_stalled";
                 ctx.session.trace.issue(
                     format!(
-                        "{tab_key} p={scroll_idx}: scrollbar_not_at_bottom_stalled (track={}, below_thumb={}, last_thumb={:.0})",
+                        "{tab_key} p={scroll_idx}: scrollbar_not_at_bottom_stalled (track={}, below_thumb={}, last_thumb={:.0}, sb_bot={sb_bot:.0})",
                         check_sb.track_samples, check_sb.track_below_thumb, check_sb.last_thumb_y
                     ),
                     Some(check_bgr),
@@ -1545,7 +1585,32 @@ fn scan_suit_list_tab(
         }
 
         let disp_design = disp_px / ui.scale;
-        let next_phase = phase - disp_design;
+        let mut next_phase = phase - disp_design;
+        let mut lock_rows = Vec::new();
+        let mut ly = next_phase;
+        while ly < top_mask_end {
+            ly += SUIT_LIST_ROW_STEP;
+        }
+        let lock_bot = if next_sb.present && !next_sb.at_bottom {
+            bot_mask_start
+        } else {
+            view_bottom
+        };
+        while ly + 395.0 <= lock_bot {
+            lock_rows.push(ly);
+            ly += SUIT_LIST_ROW_STEP;
+        }
+        let phase_corr = refine_grid_phase(
+            &next_frame.bgr,
+            ui,
+            GridPhaseKind::SuitList,
+            x0,
+            SUIT_LIST_COLS,
+            SUIT_LIST_COL_STEP,
+            &lock_rows,
+        );
+        next_phase += phase_corr;
+
         let mut next_first_y = next_phase;
         while next_first_y < 40.0 {
             next_first_y += SUIT_LIST_ROW_STEP;
@@ -1558,7 +1623,7 @@ fn scan_suit_list_tab(
             .max(0.0) as usize;
 
         ctx.session.trace.log(format!(
-            "  {tab_key} p={scroll_idx} scrolled notches={used_notches} disp={disp_px:.2}px({disp_design:.1}d) score={shift_score:.3} adv={advance} ppn={pixels_per_notch:.2}"
+            "  {tab_key} p={scroll_idx} scrolled notches={used_notches} disp={disp_px:.2}px({disp_design:.1}d) score={shift_score:.3} m={shift_margin:.3} corr={phase_corr:+.2}d adv={advance} ppn={pixels_per_notch:.2}"
         ));
 
         scrolled_pages += 1;
@@ -1770,13 +1835,20 @@ fn inspect_dress_page(
                 catalog.icon_sz,
                 catalog.icon_sz,
             );
-            let mut scores = score_all_items(&cap, pool, catalog, catalog.icon_sz, 0.0);
-            if matches!(pool_kind, DressPoolKind::Rare)
-                && let Some(prop) = detect_dress_prop(bgr, ui, cx, ry)
-            {
-                for (score, item) in scores.iter_mut().zip(pool.iter()) {
-                    if item.prop != prop {
-                        *score -= DRESS_PROP_MISMATCH_PENALTY;
+            let mut scores = score_all_items(&cap, pool, catalog, SKETCH_ICON_BOUNDS, 0.0);
+            if matches!(pool_kind, DressPoolKind::Rare) {
+                if let Some(prop) = detect_dress_prop(bgr, ui, cx, ry) {
+                    for (score, item) in scores.iter_mut().zip(pool.iter()) {
+                        if item.prop != prop {
+                            *score -= DRESS_PROP_MISMATCH_PENALTY;
+                        }
+                    }
+                }
+                if let Some(quality) = detect_dress_quality(bgr, ui, cx, ry) {
+                    for (score, item) in scores.iter_mut().zip(pool.iter()) {
+                        if item.quality != quality {
+                            *score -= DRESS_QUALITY_MISMATCH_PENALTY;
+                        }
                     }
                 }
             }
@@ -1858,7 +1930,7 @@ fn align_dress_start_row(
         return (estimated_start, 0);
     }
 
-    let search_lo = estimated_start.saturating_sub(12);
+    let search_lo = estimated_start.saturating_sub(24);
     let search_hi = accepted_rows_ids.len();
     let mut best_start = estimated_start;
     let mut best_matches = 0usize;
@@ -1941,7 +2013,14 @@ fn scan_item_grid(
     let x0 = DRESS_X0 + ui.center_dx;
     let sb_x = 1879.0 + ui.center_dx;
     let sb_top = 100.0;
-    let sb_bot = ui.design_h - 60.0;
+    let sb_bot = tile_bottom - 14.0;
+    let dress_grid_rect = [
+        x0,
+        DRESS_LIST_TOP_Y,
+        DRESS_COLS as f64 * DRESS_COL_STEP,
+        (tile_bottom - DRESS_LIST_TOP_Y).max(100.0),
+    ];
+    let dress_row_step_px = ui.py(DRESS_ROW_STEP).round().max(32.0) as i32;
 
     ctx.session.progress.category = key.to_string();
     ctx.session.progress.stage = Stage::Collecting;
@@ -1967,7 +2046,8 @@ fn scan_item_grid(
         window::check(&ctx.control, &target, true)?;
 
         let sb = detect_scrollbar(&prev_frame.bgr, ui, sb_x, sb_top, sb_bot);
-        let readable_bottom = if sb.present && !sb.at_bottom {
+        let at_bottom = sb.at_bottom || bottom_rescanned;
+        let readable_bottom = if sb.present && !at_bottom {
             bot_mask_start
         } else {
             tile_bottom
@@ -2227,19 +2307,25 @@ fn scan_item_grid(
             exit_reason = "no_scrollbar";
             break;
         }
+        if bottom_rescanned {
+            exit_reason = "confirmed_at_bottom_after_rescan";
+            break;
+        }
         if sb.at_bottom {
             exit_reason = "scrollbar_at_bottom";
             break;
         }
         if saw_partial_or_empty {
-            ctx.session.trace.issue(
-                format!(
-                    "{key} p={scroll_idx}: partial_row_before_bottom (sb below_thumb={}, last_thumb={:.0})",
-                    sb.track_below_thumb, sb.last_thumb_y
-                ),
-                Some(&prev_frame.bgr),
-                Some(&format!("anomaly_{key}_partial_not_bottom")),
-            );
+            if sb.track_below_thumb > 5 {
+                ctx.session.trace.issue(
+                    format!(
+                        "{key} p={scroll_idx}: partial_row_before_bottom (sb below_thumb={}, last_thumb={:.0})",
+                        sb.track_below_thumb, sb.last_thumb_y
+                    ),
+                    Some(&prev_frame.bgr),
+                    Some(&format!("anomaly_{key}_partial_not_bottom")),
+                );
+            }
             if card_hover_pts.is_empty() {
                 exit_reason = "empty_page_before_bottom";
                 break;
@@ -2284,17 +2370,17 @@ fn scan_item_grid(
         let strip_h = ui.py(strip_h_design).round() as i32;
         let min_y = ui.py(DRESS_TOP_Y).round() as i32;
 
-        let mut moved: Option<(Frame, f64, f64, i32)> = None;
+        let mut moved: Option<(Frame, f64, f64, f64, i32)> = None;
         for attempt in 0..3 {
             if attempt > 0 {
-                thread::sleep(Duration::from_millis(280));
+                thread::sleep(Duration::from_millis(240));
             }
             let scroll_pt =
                 pick_dress_scroll_point(ctx, ui, x0, tile_bottom, &card_hover_pts, attempt)?;
-            let after_scroll = capture::source_time();
             window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, Some(park_pt))?;
-            thread::sleep(Duration::from_millis(160));
-            let Some(cand) = wait_frame(ctx, after_scroll, 2.0, true)? else {
+            let after_wheel = capture::source_time();
+            thread::sleep(Duration::from_millis(140));
+            let Some(mut cand) = wait_frame(ctx, after_wheel, 1.2, false)? else {
                 ctx.session.trace.log(format!(
                     "  {key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: wait_frame timeout",
                     scroll_pt.x, scroll_pt.y
@@ -2302,52 +2388,70 @@ fn scan_item_grid(
                 continue;
             };
 
-            let (mut disp_px, mut shift_score) = measure_vertical_shift(
-                &prev_frame.bgr,
-                &cand.bgr,
-                strip_x,
-                strip_y,
-                strip_w,
-                strip_h,
-                min_y,
-            );
-            if disp_px <= 3.0 || shift_score < 0.58 {
-                let anchor_y = full_row_ys
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| *row_ys.last().unwrap());
-                let fb_y = ui.py(anchor_y + DRESS_ICON_DY).round() as i32;
-                let fb_h = ui.py(220.0).round() as i32;
-                let (fb_disp, fb_score) = measure_vertical_shift(
+            let measure_pair = |cand_bgr: &BgrImage| {
+                let mut shift = measure_vertical_shift(
                     &prev_frame.bgr,
-                    &cand.bgr,
+                    cand_bgr,
                     strip_x,
-                    fb_y,
+                    strip_y,
                     strip_w,
-                    fb_h,
-                    0,
+                    strip_h,
+                    min_y,
+                    dress_row_step_px,
                 );
-                if fb_score > shift_score && fb_disp > 3.0 {
-                    disp_px = fb_disp;
-                    shift_score = fb_score;
+                if shift.disp_px <= 3.0 || shift.score < 0.58 || shift.margin < 0.04 {
+                    let anchor_y = full_row_ys
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| *row_ys.last().unwrap());
+                    let fb_y = ui.py(anchor_y + DRESS_ICON_DY).round() as i32;
+                    let fb_h = ui.py(220.0).round() as i32;
+                    let fb = measure_vertical_shift(
+                        &prev_frame.bgr,
+                        cand_bgr,
+                        strip_x,
+                        fb_y,
+                        strip_w,
+                        fb_h,
+                        0,
+                        dress_row_step_px,
+                    );
+                    let fb_better = fb.disp_px > 3.0
+                        && ((fb.margin >= 0.04 && shift.margin < 0.04 && fb.score >= 0.55)
+                            || fb.score > shift.score);
+                    if fb_better {
+                        shift = fb;
+                    }
+                }
+                shift
+            };
+
+            let mut shift = measure_pair(&cand.bgr);
+            if shift.disp_px <= 3.0
+                && let Some(later) = wait_frame(ctx, capture::source_time(), 0.45, false)?
+            {
+                let later_shift = measure_pair(&later.bgr);
+                if later_shift.disp_px > shift.disp_px {
+                    cand = later;
+                    shift = later_shift;
                 }
             }
 
-            if disp_px > 3.0 && shift_score >= 0.55 {
-                moved = Some((cand, disp_px, shift_score, notches));
+            if shift.disp_px > 3.0 && shift.score >= 0.55 {
+                moved = Some((cand, shift.disp_px, shift.score, shift.margin, notches));
                 break;
             }
             ctx.session.trace.log(format!(
-                "  {key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: weak shift disp={disp_px:.2}px score={shift_score:.3}",
-                scroll_pt.x, scroll_pt.y
+                "  {key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: weak shift disp={:.2}px score={:.3} margin={:.3}",
+                scroll_pt.x, scroll_pt.y, shift.disp_px, shift.score, shift.margin
             ));
-            if disp_px > 3.0 {
+            if shift.disp_px > 3.0 {
                 break;
             }
         }
 
-        let Some((next_frame, disp_px, shift_score, used_notches)) = moved else {
-            let latest = wait_frame(ctx, capture::source_time(), 0.8, false)?.or({
+        let Some((next_frame, disp_px, shift_score, shift_margin, used_notches)) = moved else {
+            let latest = wait_frame(ctx, capture::source_time(), 0.6, false)?.or({
                 let deadline = Instant::now() + Duration::from_secs(1);
                 capture::read_reference(&ctx.capture, deadline, &|| {
                     window::check(&ctx.control, &target, true)
@@ -2355,7 +2459,12 @@ fn scan_item_grid(
             });
             let check_bgr = latest.as_ref().map(|f| &f.bgr).unwrap_or(&prev_frame.bgr);
             let check_sb = detect_scrollbar(check_bgr, ui, sb_x, sb_top, sb_bot);
-            if !check_sb.present || check_sb.at_bottom {
+            let grid_diff =
+                region_diff_fraction(&prev_frame.bgr, check_bgr, ui, dress_grid_rect, 20);
+            if !check_sb.present
+                || check_sb.at_bottom
+                || (check_sb.track_below_thumb <= 1 && grid_diff < 0.008)
+            {
                 if readable_bottom < tile_bottom && !bottom_rescanned {
                     bottom_rescanned = true;
                     if let Some(frame) = latest {
@@ -2364,12 +2473,12 @@ fn scan_item_grid(
                     prev_start_row = current_start_row;
                     continue;
                 }
-                exit_reason = "scrollbar_at_bottom_after_retry";
+                exit_reason = "confirmed_at_bottom_after_probe";
             } else {
                 exit_reason = "scroll_stalled";
                 ctx.session.trace.issue(
                     format!(
-                        "{key} p={scroll_idx}: scrollbar_not_at_bottom_stalled (track={}, below_thumb={}, last_thumb={:.0})",
+                        "{key} p={scroll_idx}: scrollbar_not_at_bottom_stalled (track={}, below_thumb={}, last_thumb={:.0}, sb_bot={sb_bot:.0})",
                         check_sb.track_samples, check_sb.track_below_thumb, check_sb.last_thumb_y
                     ),
                     Some(check_bgr),
@@ -2394,7 +2503,32 @@ fn scan_item_grid(
         }
 
         let disp_design = disp_px / ui.scale;
-        let next_phase = phase - disp_design;
+        let mut next_phase = phase - disp_design;
+        let mut lock_rows = Vec::new();
+        let mut ly = next_phase;
+        while ly < top_mask_end {
+            ly += DRESS_ROW_STEP;
+        }
+        let lock_bot = if next_sb.present && !next_sb.at_bottom {
+            bot_mask_start
+        } else {
+            tile_bottom
+        };
+        while ly + 310.0 <= lock_bot {
+            lock_rows.push(ly);
+            ly += DRESS_ROW_STEP;
+        }
+        let phase_corr = refine_grid_phase(
+            &next_frame.bgr,
+            ui,
+            GridPhaseKind::Dress,
+            x0,
+            DRESS_COLS,
+            DRESS_COL_STEP,
+            &lock_rows,
+        );
+        next_phase += phase_corr;
+
         let mut next_first_y = next_phase;
         while next_first_y < 85.0 {
             next_first_y += DRESS_ROW_STEP;
@@ -2407,7 +2541,7 @@ fn scan_item_grid(
             .max(0.0) as usize;
 
         ctx.session.trace.log(format!(
-            "  {key} p={scroll_idx} scrolled notches={used_notches} disp={disp_px:.2}px({disp_design:.1}d) score={shift_score:.3} adv={advance} ppn={pixels_per_notch:.2}"
+            "  {key} p={scroll_idx} scrolled notches={used_notches} disp={disp_px:.2}px({disp_design:.1}d) score={shift_score:.3} m={shift_margin:.3} corr={phase_corr:+.2}d adv={advance} ppn={pixels_per_notch:.2}"
         ));
 
         prev_first_y = next_first_y;

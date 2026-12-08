@@ -8,10 +8,10 @@ use crate::core::{Error, error};
 use crate::features::result::ExportData;
 use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::catalog::{
-    self, CatalogItem, ScanCatalog, UiTransform, classify_rejuv_level, detect_rejuv_prop,
-    detect_rejuv_quality, detect_scrollbar, downsample_bgr_to_rgb, has_rejuv_card,
-    measure_vertical_shift, region_diff_fraction, rejuv_category_key,
-    resolve_unique_matches_with_margins, score_all_items,
+    self, CatalogItem, GridPhaseKind, IconBounds, ScanCatalog, UiTransform, classify_rejuv_level,
+    detect_rejuv_prop, detect_rejuv_quality, detect_scrollbar, downsample_bgr_to_rgb,
+    has_rejuv_card, measure_vertical_shift, refine_grid_phase, region_diff_fraction,
+    rejuv_category_key, resolve_unique_matches_with_margins, score_all_items,
 };
 use crate::features::scan::progress::publish_progress;
 use crate::features::scan::runtime::{self, ScanInterrupt};
@@ -48,7 +48,8 @@ const ROW_STEP: f64 = 368.0;
 const ICON_DX: f64 = 30.0;
 const ICON_DY: f64 = 32.0;
 const ICON_SZ: f64 = 205.0;
-const ICON_MAX_Y: usize = 21;
+// Exclude outer card frame borders and edge bubble bleed from 24x24 icon ZNCC.
+const REJUV_ICON_BOUNDS: IconBounds = IconBounds::new(2, 22, 1, 21);
 
 // List edge fade dims roughly the top 7.4% and bottom 7.0% of the visible grid height.
 const MASK_UV_FRACTION: f64 = 0.075;
@@ -447,7 +448,7 @@ fn inspect_rejuv_page(
                 catalog.icon_sz,
                 catalog.icon_sz,
             );
-            let mut scores = score_all_items(&cap, items, catalog, ICON_MAX_Y, 0.008);
+            let mut scores = score_all_items(&cap, items, catalog, REJUV_ICON_BOUNDS, 0.008);
             if let Some(prop) = detect_rejuv_prop(bgr, ui, cx, ry) {
                 for (sc, it) in scores.iter_mut().zip(items.iter()) {
                     if it.prop != prop {
@@ -593,7 +594,7 @@ fn align_start_row(
         return (estimated_start, 0);
     }
 
-    let search_lo = estimated_start.saturating_sub(12);
+    let search_lo = estimated_start.saturating_sub(24);
     let search_hi = accepted_rows_ids.len();
     let mut best_start = estimated_start;
     let mut best_matches = 0usize;
@@ -646,6 +647,13 @@ fn scan_category(
     let list_h = (ui.design_h - GRID_TOP_Y).max(1.0);
     let top_mask_end = GRID_TOP_Y + MASK_UV_FRACTION * list_h;
     let bot_mask_start = ui.design_h - MASK_UV_FRACTION * list_h;
+    let grid_rect = [
+        GRID_X0,
+        GRID_TOP_Y,
+        (ui.design_w - GRID_X0 - GRID_RIGHT_MARGIN).max(100.0),
+        list_h,
+    ];
+    let row_step_px = ui.py(ROW_STEP).round().max(32.0) as i32;
     let park_pt = ui.point(PARK_X, PARK_Y);
 
     let mut observed: Vec<ObservedCard> = Vec::new();
@@ -664,8 +672,9 @@ fn scan_category(
         window::check(&ctx.control, &target, true)?;
 
         let sb = detect_scrollbar(&prev_frame.bgr, ui, sb_x, sb_top, sb_bot);
+        let at_bottom = sb.at_bottom || bottom_rescanned;
         // Bottom edge fade (~7.0% of list height) dims the last row whenever the list is not at the bottom.
-        let readable_bottom = if sb.present && !sb.at_bottom {
+        let readable_bottom = if sb.present && !at_bottom {
             bot_mask_start
         } else {
             ui.design_h
@@ -957,19 +966,25 @@ fn scan_category(
             exit_reason = "no_scrollbar";
             break;
         }
+        if bottom_rescanned {
+            exit_reason = "confirmed_at_bottom_after_rescan";
+            break;
+        }
         if sb.at_bottom {
             exit_reason = "scrollbar_at_bottom";
             break;
         }
         if saw_partial_or_empty {
-            ctx.session.trace.issue(
-                format!(
-                    "{key} p={scroll_idx}: partial_row_before_bottom (sb below_thumb={}, last_thumb={:.0})",
-                    sb.track_below_thumb, sb.last_thumb_y
-                ),
-                Some(&prev_frame.bgr),
-                Some(&format!("anomaly_{key}_partial_not_bottom")),
-            );
+            if sb.track_below_thumb > 5 {
+                ctx.session.trace.issue(
+                    format!(
+                        "{key} p={scroll_idx}: partial_row_before_bottom (sb below_thumb={}, last_thumb={:.0})",
+                        sb.track_below_thumb, sb.last_thumb_y
+                    ),
+                    Some(&prev_frame.bgr),
+                    Some(&format!("anomaly_{key}_partial_not_bottom")),
+                );
+            }
             if card_hover_pts.is_empty() {
                 exit_reason = "empty_page_before_bottom";
                 break;
@@ -996,7 +1011,7 @@ fn scan_category(
 
         let readable_rows = row_ys.len();
         let max_safe_design = (strip_y_design - safe_strip_top_y).max(ROW_STEP * 0.45);
-        // Keep >= 2 overlapping rows on tall views (1280x2560) and >= 1 row on 1080p.
+        // Keep >= 2 overlapping rows on tall views and >= 1 row on short views.
         let keep_overlap_rows = if readable_rows >= 4 { 2 } else { 1 };
         let notches = if *pixels_per_notch > 0.0 {
             let target_design = (((readable_rows.saturating_sub(keep_overlap_rows)).max(1) as f64)
@@ -1017,16 +1032,16 @@ fn scan_category(
         let strip_h = ui.py(strip_h_design).round() as i32;
         let min_y = ui.py(GRID_TOP_Y).round() as i32;
 
-        let mut moved: Option<(Frame, f64, f64, i32)> = None;
+        let mut moved: Option<(Frame, f64, f64, f64, i32)> = None;
         for attempt in 0..3 {
             if attempt > 0 {
-                thread::sleep(Duration::from_millis(280));
+                thread::sleep(Duration::from_millis(240));
             }
             let scroll_pt = pick_scroll_point(ctx, ui, &card_hover_pts, attempt)?;
-            let after_scroll = capture::source_time();
             window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, Some(park_pt))?;
-            thread::sleep(Duration::from_millis(160));
-            let Some(cand) = wait_frame(ctx, after_scroll, 2.0, true)? else {
+            let after_wheel = capture::source_time();
+            thread::sleep(Duration::from_millis(140));
+            let Some(mut cand) = wait_frame(ctx, after_wheel, 1.2, false)? else {
                 ctx.session.trace.log(format!(
                     "  {key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: wait_frame timeout",
                     scroll_pt.x, scroll_pt.y
@@ -1034,52 +1049,70 @@ fn scan_category(
                 continue;
             };
 
-            let (mut disp_px, mut shift_score) = measure_vertical_shift(
-                &prev_frame.bgr,
-                &cand.bgr,
-                strip_x,
-                strip_y,
-                strip_w,
-                strip_h,
-                min_y,
-            );
-            if disp_px <= 3.0 || shift_score < 0.58 {
-                let anchor_y = full_row_ys
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| *row_ys.last().unwrap());
-                let fb_y = ui.py(anchor_y + ICON_DY).round() as i32;
-                let fb_h = ui.py(210.0).round() as i32;
-                let (fb_disp, fb_score) = measure_vertical_shift(
+            let measure_pair = |cand_bgr: &BgrImage| {
+                let mut shift = measure_vertical_shift(
                     &prev_frame.bgr,
-                    &cand.bgr,
+                    cand_bgr,
                     strip_x,
-                    fb_y,
+                    strip_y,
                     strip_w,
-                    fb_h,
-                    0,
+                    strip_h,
+                    min_y,
+                    row_step_px,
                 );
-                if fb_score > shift_score && fb_disp > 3.0 {
-                    disp_px = fb_disp;
-                    shift_score = fb_score;
+                if shift.disp_px <= 3.0 || shift.score < 0.58 || shift.margin < 0.04 {
+                    let anchor_y = full_row_ys
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| *row_ys.last().unwrap());
+                    let fb_y = ui.py(anchor_y + ICON_DY).round() as i32;
+                    let fb_h = ui.py(210.0).round() as i32;
+                    let fb = measure_vertical_shift(
+                        &prev_frame.bgr,
+                        cand_bgr,
+                        strip_x,
+                        fb_y,
+                        strip_w,
+                        fb_h,
+                        0,
+                        row_step_px,
+                    );
+                    let fb_better = fb.disp_px > 3.0
+                        && ((fb.margin >= 0.04 && shift.margin < 0.04 && fb.score >= 0.55)
+                            || fb.score > shift.score);
+                    if fb_better {
+                        shift = fb;
+                    }
+                }
+                shift
+            };
+
+            let mut shift = measure_pair(&cand.bgr);
+            if shift.disp_px <= 3.0
+                && let Some(later) = wait_frame(ctx, capture::source_time(), 0.45, false)?
+            {
+                let later_shift = measure_pair(&later.bgr);
+                if later_shift.disp_px > shift.disp_px {
+                    cand = later;
+                    shift = later_shift;
                 }
             }
 
-            if disp_px > 3.0 && shift_score >= 0.55 {
-                moved = Some((cand, disp_px, shift_score, notches));
+            if shift.disp_px > 3.0 && shift.score >= 0.55 {
+                moved = Some((cand, shift.disp_px, shift.score, shift.margin, notches));
                 break;
             }
             ctx.session.trace.log(format!(
-                "  {key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: weak shift disp={disp_px:.2}px score={shift_score:.3}",
-                scroll_pt.x, scroll_pt.y
+                "  {key} p={scroll_idx} scroll attempt={attempt} pt=({},{}) notches={notches}: weak shift disp={:.2}px score={:.3} margin={:.3}",
+                scroll_pt.x, scroll_pt.y, shift.disp_px, shift.score, shift.margin
             ));
-            if disp_px > 3.0 {
+            if shift.disp_px > 3.0 {
                 break;
             }
         }
 
-        let Some((next_frame, disp_px, shift_score, used_notches)) = moved else {
-            let latest = wait_frame(ctx, capture::source_time(), 0.8, false)?.or({
+        let Some((next_frame, disp_px, shift_score, shift_margin, used_notches)) = moved else {
+            let latest = wait_frame(ctx, capture::source_time(), 0.6, false)?.or({
                 let deadline = Instant::now() + Duration::from_secs(1);
                 capture::read_reference(&ctx.capture, deadline, &|| {
                     window::check(&ctx.control, &target, true)
@@ -1087,7 +1120,11 @@ fn scan_category(
             });
             let check_bgr = latest.as_ref().map(|f| &f.bgr).unwrap_or(&prev_frame.bgr);
             let check_sb = detect_scrollbar(check_bgr, ui, sb_x, sb_top, sb_bot);
-            if !check_sb.present || check_sb.at_bottom {
+            let grid_diff = region_diff_fraction(&prev_frame.bgr, check_bgr, ui, grid_rect, 42);
+            if !check_sb.present
+                || check_sb.at_bottom
+                || (check_sb.track_below_thumb <= 1 && grid_diff < 0.015)
+            {
                 // If the bottom fade hid the final row on this pass and the scrollbar has now settled
                 // at the bottom, run one final unmasked pass before exiting.
                 if readable_bottom < ui.design_h && !bottom_rescanned {
@@ -1098,12 +1135,12 @@ fn scan_category(
                     prev_start_row = current_start_row;
                     continue;
                 }
-                exit_reason = "scrollbar_at_bottom_after_retry";
+                exit_reason = "confirmed_at_bottom_after_probe";
             } else {
                 exit_reason = "scroll_stalled";
                 ctx.session.trace.issue(
                     format!(
-                        "{key} p={scroll_idx}: scrollbar_not_at_bottom_stalled (track={}, below_thumb={}, last_thumb={:.0})",
+                        "{key} p={scroll_idx}: scrollbar_not_at_bottom_stalled (track={}, below_thumb={}, last_thumb={:.0}, sb_bot={sb_bot:.0})",
                         check_sb.track_samples, check_sb.track_below_thumb, check_sb.last_thumb_y
                     ),
                     Some(check_bgr),
@@ -1128,7 +1165,32 @@ fn scan_category(
         }
 
         let disp_design = disp_px / ui.scale;
-        let next_phase = phase - disp_design;
+        let mut next_phase = phase - disp_design;
+        let mut lock_rows = Vec::new();
+        let mut ly = next_phase;
+        while ly < top_mask_end {
+            ly += ROW_STEP;
+        }
+        let lock_bot = if next_sb.present && !next_sb.at_bottom {
+            bot_mask_start
+        } else {
+            ui.design_h
+        };
+        while ly + 275.0 <= lock_bot {
+            lock_rows.push(ly);
+            ly += ROW_STEP;
+        }
+        let phase_corr = refine_grid_phase(
+            &next_frame.bgr,
+            ui,
+            GridPhaseKind::Rejuvenate,
+            GRID_X0,
+            cols,
+            COL_STEP,
+            &lock_rows,
+        );
+        next_phase += phase_corr;
+
         let mut next_first_y = next_phase;
         while next_first_y < 126.0 {
             next_first_y += ROW_STEP;
@@ -1141,7 +1203,7 @@ fn scan_category(
             .max(0.0) as usize;
 
         ctx.session.trace.log(format!(
-            "  {key} p={scroll_idx} scrolled notches={used_notches} disp={disp_px:.2}px({disp_design:.1}d) score={shift_score:.3} adv={advance} ppn={:.2}",
+            "  {key} p={scroll_idx} scrolled notches={used_notches} disp={disp_px:.2}px({disp_design:.1}d) score={shift_score:.3} m={shift_margin:.3} corr={phase_corr:+.2}d adv={advance} ppn={:.2}",
             *pixels_per_notch
         ));
 

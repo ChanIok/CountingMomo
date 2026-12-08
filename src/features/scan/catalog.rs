@@ -612,7 +612,66 @@ pub fn downsample_bgr_to_rgb(
     out
 }
 
+/// Inclusive-start, exclusive-end sub-rectangle within a downsampled `icon_sz x icon_sz` patch,
+/// excluding outer card frames or overlays from both background estimation and ZNCC scoring.
+#[derive(Debug, Clone, Copy)]
+pub struct IconBounds {
+    pub x0: usize,
+    pub x1: usize,
+    pub y0: usize,
+    pub y1: usize,
+}
+
+impl IconBounds {
+    pub const fn new(x0: usize, x1: usize, y0: usize, y1: usize) -> Self {
+        Self { x0, x1, y0, y1 }
+    }
+
+    fn clamped(self, sz: usize) -> Self {
+        let x1 = self.x1.min(sz);
+        let y1 = self.y1.min(sz);
+        let x0 = self.x0.min(x1);
+        let y0 = self.y0.min(y1);
+        Self { x0, x1, y0, y1 }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VerticalBg {
+    pub top: [f64; 3],
+    pub bot: [f64; 3],
+}
+
+impl VerticalBg {
+    pub const fn flat(rgb: [f64; 3]) -> Self {
+        Self { top: rgb, bot: rgb }
+    }
+
+    #[inline]
+    pub fn at(self, u: f64) -> [f64; 3] {
+        [
+            self.top[0] + (self.bot[0] - self.top[0]) * u,
+            self.top[1] + (self.bot[1] - self.top[1]) * u,
+            self.top[2] + (self.bot[2] - self.top[2]) * u,
+        ]
+    }
+}
+
+fn median_rgb(rs: &mut [u8], gs: &mut [u8], bs: &mut [u8]) -> [f64; 3] {
+    if rs.is_empty() {
+        return [0.0; 3];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    [rs[mid] as f64, gs[mid] as f64, bs[mid] as f64]
+}
+
 pub fn estimate_border_bg(cap_rgb: &[u8], w: usize, h: usize) -> [f64; 3] {
+    if w == 0 || h == 0 {
+        return [0.0; 3];
+    }
     let mut rs = Vec::with_capacity(2 * (w + h));
     let mut gs = Vec::with_capacity(2 * (w + h));
     let mut bs = Vec::with_capacity(2 * (w + h));
@@ -626,24 +685,79 @@ pub fn estimate_border_bg(cap_rgb: &[u8], w: usize, h: usize) -> [f64; 3] {
             }
         }
     }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
-    let mid = rs.len() / 2;
-    [rs[mid] as f64, gs[mid] as f64, bs[mid] as f64]
+    median_rgb(&mut rs, &mut gs, &mut bs)
+}
+
+/// Estimate a linear top-to-bottom background gradient from the upper and lower border bands
+/// of `x0..x1, y0..y1`, detrending card parchment/backdrop gradients without stored templates.
+fn estimate_region_vertical_bg(
+    cap_rgb: &[u8],
+    stride_w: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> VerticalBg {
+    if x1 <= x0 || y1 <= y0 {
+        return VerticalBg::flat([0.0; 3]);
+    }
+    let span = x1 - x0;
+    let mut r_top = Vec::with_capacity(span + 6);
+    let mut g_top = Vec::with_capacity(span + 6);
+    let mut b_top = Vec::with_capacity(span + 6);
+    let mut r_bot = Vec::with_capacity(span + 6);
+    let mut g_bot = Vec::with_capacity(span + 6);
+    let mut b_bot = Vec::with_capacity(span + 6);
+
+    for x in x0..x1 {
+        let ot = (y0 * stride_w + x) * 3;
+        r_top.push(cap_rgb[ot]);
+        g_top.push(cap_rgb[ot + 1]);
+        b_top.push(cap_rgb[ot + 2]);
+
+        let ob = ((y1 - 1) * stride_w + x) * 3;
+        r_bot.push(cap_rgb[ob]);
+        g_bot.push(cap_rgb[ob + 1]);
+        b_bot.push(cap_rgb[ob + 2]);
+    }
+
+    let side_rows = 3.min((y1 - y0).saturating_sub(1));
+    for dy in 1..=side_rows {
+        for x in [x0, x1 - 1] {
+            let ot = ((y0 + dy) * stride_w + x) * 3;
+            r_top.push(cap_rgb[ot]);
+            g_top.push(cap_rgb[ot + 1]);
+            b_top.push(cap_rgb[ot + 2]);
+
+            let ob = ((y1 - 1 - dy) * stride_w + x) * 3;
+            r_bot.push(cap_rgb[ob]);
+            g_bot.push(cap_rgb[ob + 1]);
+            b_bot.push(cap_rgb[ob + 2]);
+        }
+    }
+
+    VerticalBg {
+        top: median_rgb(&mut r_top, &mut g_top, &mut b_top),
+        bot: median_rgb(&mut r_bot, &mut g_bot, &mut b_bot),
+    }
 }
 
 /// Joint RGB ZNCC minus optional foreground chroma L1 penalty (`chroma_weight > 0` separates
 /// same-silhouette recolors in Glow Up without hurting sepia-tinted Sketches cards).
 pub fn score_icon(
     cap_rgb: &[u8],
-    bg: [f64; 3],
+    bg_grad: VerticalBg,
     tpl_rgba: &[u8],
     sz: usize,
-    max_y: usize,
+    bounds: IconBounds,
     chroma_weight: f64,
 ) -> f64 {
-    let n = (sz * max_y) as f64;
+    let b = bounds.clamped(sz);
+    let n = ((b.x1 - b.x0) * (b.y1 - b.y0)) as f64;
+    if n <= 1.0 {
+        return 0.0;
+    }
+    let y_span = (b.y1 - 1 - b.y0).max(1) as f64;
     let mut sum_c = [0.0f64; 3];
     let mut sum_t = [0.0f64; 3];
     let mut sq_c = [0.0f64; 3];
@@ -652,8 +766,9 @@ pub fn score_icon(
     let mut chroma_sum = 0.0f64;
     let mut fg_count = 0usize;
 
-    for y in 0..max_y {
-        for x in 0..sz {
+    for y in b.y0..b.y1 {
+        let bg = bg_grad.at((y - b.y0) as f64 / y_span);
+        for x in b.x0..b.x1 {
             let idx = y * sz + x;
             let co = idx * 3;
             let to = idx * 4;
@@ -709,13 +824,14 @@ pub fn match_items(
     cap_rgb: &[u8],
     items: &[CatalogItem],
     catalog: &ScanCatalog,
-    max_y: usize,
+    bounds: IconBounds,
     chroma_weight: f64,
 ) -> Option<IconMatch> {
     if items.is_empty() {
         return None;
     }
-    let bg = estimate_border_bg(cap_rgb, catalog.icon_sz, catalog.icon_sz);
+    let b = bounds.clamped(catalog.icon_sz);
+    let bg = estimate_region_vertical_bg(cap_rgb, catalog.icon_sz, b.x0, b.x1, b.y0, b.y1);
     let mut best_idx = 0usize;
     let mut best_score = f64::NEG_INFINITY;
     let mut second_score = f64::NEG_INFINITY;
@@ -726,7 +842,7 @@ pub fn match_items(
             bg,
             &catalog.icon_pool[item.icon_idx],
             catalog.icon_sz,
-            max_y,
+            b,
             chroma_weight,
         );
         if s > best_score {
@@ -756,10 +872,11 @@ pub fn score_all_items(
     cap_rgb: &[u8],
     items: &[CatalogItem],
     catalog: &ScanCatalog,
-    max_y: usize,
+    bounds: IconBounds,
     chroma_weight: f64,
 ) -> Vec<f64> {
-    let bg = estimate_border_bg(cap_rgb, catalog.icon_sz, catalog.icon_sz);
+    let b = bounds.clamped(catalog.icon_sz);
+    let bg = estimate_region_vertical_bg(cap_rgb, catalog.icon_sz, b.x0, b.x1, b.y0, b.y1);
     items
         .iter()
         .map(|item| {
@@ -768,7 +885,7 @@ pub fn score_all_items(
                 bg,
                 &catalog.icon_pool[item.icon_idx],
                 catalog.icon_sz,
-                max_y,
+                b,
                 chroma_weight,
             )
         })
@@ -1058,14 +1175,74 @@ fn edge_removal_margin(
     cycle_drop.min(fwd_unmatched.saturating_add(bwd_drop))
 }
 
+fn suit_portrait_interior(w: usize, h: usize, max_y: usize) -> (usize, usize, usize, usize) {
+    let y1 = h.min(max_y);
+    // Exclude the curved outer arch (`y < 2`) and white vertical card borders (`x == 0`, `x == w - 1`)
+    // so low-contrast pastel outfits are not swamped by card-frame edges.
+    if w >= 6 && y1 >= 6 {
+        (1, w - 1, 2, y1)
+    } else {
+        (0, w, 0, y1)
+    }
+}
+
+fn estimate_suit_interior_bg(cap_rgb: &[u8], w: usize, h: usize, max_y: usize) -> VerticalBg {
+    let (x0, x1, y0, y1) = suit_portrait_interior(w, h, max_y);
+    let mid_y = (y0 + y1) / 2;
+    let mut r_top = Vec::new();
+    let mut g_top = Vec::new();
+    let mut b_top = Vec::new();
+    let mut r_bot = Vec::new();
+    let mut g_bot = Vec::new();
+    let mut b_bot = Vec::new();
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if (x < 4 && y >= 13) || (x >= 12 && y < 4) {
+                continue;
+            }
+            if x == x0 || x + 1 == x1 || y == y0 {
+                let o = (y * w + x) * 3;
+                if y < mid_y {
+                    r_top.push(cap_rgb[o]);
+                    g_top.push(cap_rgb[o + 1]);
+                    b_top.push(cap_rgb[o + 2]);
+                } else {
+                    r_bot.push(cap_rgb[o]);
+                    g_bot.push(cap_rgb[o + 1]);
+                    b_bot.push(cap_rgb[o + 2]);
+                }
+            }
+        }
+    }
+
+    if r_top.len() >= 3 && r_bot.len() >= 3 {
+        VerticalBg {
+            top: median_rgb(&mut r_top, &mut g_top, &mut b_top),
+            bot: median_rgb(&mut r_bot, &mut g_bot, &mut b_bot),
+        }
+    } else {
+        r_top.extend_from_slice(&r_bot);
+        g_top.extend_from_slice(&g_bot);
+        b_top.extend_from_slice(&b_bot);
+        if r_top.is_empty() {
+            VerticalBg::flat(estimate_border_bg(cap_rgb, w, h))
+        } else {
+            VerticalBg::flat(median_rgb(&mut r_top, &mut g_top, &mut b_top))
+        }
+    }
+}
+
 pub fn score_suit_portrait(
     cap_rgb: &[u8],
-    bg: [f64; 3],
+    bg_grad: VerticalBg,
     tpl_rgba: &[u8],
     w: usize,
     h: usize,
     max_y: usize,
 ) -> f64 {
+    let (x0, x1, y0, y1) = suit_portrait_interior(w, h, max_y);
+    let y_span = (y1.saturating_sub(1).saturating_sub(y0)).max(1) as f64;
     let mut sum_c = [0.0f64; 3];
     let mut sum_t = [0.0f64; 3];
     let mut sq_c = [0.0f64; 3];
@@ -1073,8 +1250,9 @@ pub fn score_suit_portrait(
     let mut dot = [0.0f64; 3];
     let mut count = 0.0f64;
 
-    for y in 0..h.min(max_y) {
-        for x in 0..w {
+    for y in y0..y1 {
+        let bg = bg_grad.at((y - y0) as f64 / y_span);
+        for x in x0..x1 {
             if (x < 4 && y >= 13) || (x >= 12 && y < 4) {
                 continue;
             }
@@ -1143,7 +1321,7 @@ pub fn match_suit_portrait_filtered(
         return None;
     }
     let cap_rgb = downsample_bgr_to_rgb(bgr, rx, ry, rw, rh, catalog.suit_w, catalog.suit_h);
-    let bg = estimate_border_bg(&cap_rgb, catalog.suit_w, catalog.suit_h);
+    let bg = estimate_suit_interior_bg(&cap_rgb, catalog.suit_w, catalog.suit_h, max_y);
     let mut best_idx: Option<usize> = None;
     let mut best_score = f64::NEG_INFINITY;
     let mut second_score = f64::NEG_INFINITY;
@@ -1378,6 +1556,11 @@ pub struct ScrollbarState {
 
 /// Detect presence and thumb position of a vertical list scrollbar around `center_x`.
 /// Dark translucent track (`sb <= 0.78 * bg && bg - sb >= 18`) and bright thumb (`sb >= 175 && sb - bg >= 10`).
+/// Accepts a strong dark track (`>= 15` samples), a track + thumb pair (`>= 5` track and `>= 12` thumb
+/// samples), or a long contiguous thumb (`>= 25` samples spanning `>= 45%` of the viewport height)
+/// when a barely scrollable list pushes the short remaining dark track into the bottom fade mask.
+/// `bottom_y` should be the widget's real viewport bottom (never a faded `p=0` track end), so a thumb
+/// dimmed prematurely by the bottom fade mask cannot falsely report `at_bottom`.
 pub fn detect_scrollbar(
     bgr: &BgrImage,
     ui: &UiTransform,
@@ -1448,7 +1631,14 @@ pub fn detect_scrollbar(
         }
     }
 
-    let present = track_ys.len() >= 5;
+    let thumb_span = if best_run.len() >= 2 {
+        best_run[best_run.len() - 1] - best_run[0]
+    } else {
+        0.0
+    };
+    let present = track_ys.len() >= 15
+        || (track_ys.len() >= 5 && best_run.len() >= 12)
+        || (best_run.len() >= 25 && thumb_span >= (bottom_y - top_y) * 0.45);
     let first_track_y = track_ys.first().copied().unwrap_or(-1.0);
     let last_track_y = track_ys.last().copied().unwrap_or(-1.0);
     let first_thumb_y = best_run.first().copied().unwrap_or(-1.0);
@@ -1463,12 +1653,14 @@ pub fn detect_scrollbar(
         (0, 0)
     };
 
+    // Keep `at_bottom` tight (24d) so even on 1080p a penultimate thumb dimmed by the bottom 7.5%
+    // fade never falsely exits early; any missed true-bottom falls through cleanly to the zero-disp probe.
     let at_bottom = present
         && track_below_thumb <= 1
         && if best_run.len() >= 2 {
-            last_thumb_y >= bottom_y - 44.0
+            last_thumb_y >= bottom_y - 24.0
         } else {
-            last_track_y < bottom_y - 44.0
+            last_track_y < bottom_y - 24.0
         };
     let at_top = present
         && track_above_thumb <= 1
@@ -1818,9 +2010,109 @@ pub fn detect_dress_prop(
     detect_prop_pill(bgr, ui, card_dx + 168.0, card_dy + 247.0, 72.0, 20.0)
 }
 
+/// Classify a Sketches single-piece (`sketches_rare`) card's rarity tier (`2..=5`) from its
+/// bottom colored rarity ribbon (`card_dy + 279..288`), returning `None` when clipped or ambiguous.
+pub fn detect_dress_quality(
+    bgr: &BgrImage,
+    ui: &UiTransform,
+    card_dx: f64,
+    card_dy: f64,
+) -> Option<u8> {
+    if card_dy + 298.0 > ui.design_h || bgr.width() == 0 || bgr.height() == 0 {
+        return None;
+    }
+    let sw = bgr.width() as i32;
+    let sh = bgr.height() as i32;
+    let data = bgr.as_bytes();
+    let stride = bgr.width();
+
+    let sample_row_rgb = |dy: f64| -> [f64; 3] {
+        let iy = (ui.py(card_dy + dy).round() as i32).clamp(0, sh - 1) as usize;
+        let row = iy * stride;
+        let mut r = 0.0;
+        let mut g = 0.0;
+        let mut b = 0.0;
+        let mut n = 0usize;
+        let mut dx = 70.0;
+        while dx <= 230.0 {
+            let ix = (ui.px(card_dx + dx).round() as i32).clamp(0, sw - 1) as usize;
+            let o = (row + ix) * 3;
+            b += data[o] as f64;
+            g += data[o + 1] as f64;
+            r += data[o + 2] as f64;
+            n += 1;
+            dx += 4.0;
+        }
+        if n == 0 {
+            return [0.0; 3];
+        }
+        let nf = n as f64;
+        [r / nf, g / nf, b / nf]
+    };
+
+    let bg = sample_row_rgb(294.0);
+    let mut rows: [([f64; 3], f64); 10] = [([0.0; 3], 0.0); 10];
+    for (i, off) in (279..=288).enumerate() {
+        let rgb = sample_row_rgb(off as f64);
+        let dist =
+            ((rgb[0] - bg[0]).powi(2) + (rgb[1] - bg[1]).powi(2) + (rgb[2] - bg[2]).powi(2)).sqrt();
+        rows[i] = (rgb, dist);
+    }
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if rows[0].1 < 14.0 {
+        return None;
+    }
+
+    let r = (rows[0].0[0] + rows[1].0[0] + rows[2].0[0]) / 3.0;
+    let g = (rows[0].0[1] + rows[1].0[1] + rows[2].0[1]) / 3.0;
+    let b = (rows[0].0[2] + rows[1].0[2] + rows[2].0[2]) / 3.0;
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let delta = mx - mn;
+    if delta < 14.0 {
+        return None;
+    }
+
+    let mut hue = if (mx - r).abs() < 1e-6 {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if (mx - g).abs() < 1e-6 {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    if hue < 0.0 {
+        hue += 360.0;
+    }
+
+    // Calibrated ribbon hue centers: 2 (amber 30°), 3 (blue 205°), 4 (purple 282°), 5 (pink 353°).
+    const CENTERS: [(u8, f64); 4] = [(2, 30.0), (3, 205.0), (4, 282.0), (5, 353.0)];
+    let mut best_q = 0u8;
+    let mut best_dist = 360.0f64;
+    for (q, center) in CENTERS {
+        let mut d = (hue - center).abs();
+        if d > 180.0 {
+            d = 360.0 - d;
+        }
+        if d < best_dist {
+            best_dist = d;
+            best_q = q;
+        }
+    }
+    if best_dist > 22.0 {
+        return None;
+    }
+    // Parchment sits near ~30°, so require strong saturation before classifying a card as 2-star.
+    if best_q == 2 && delta < 42.0 {
+        return None;
+    }
+    Some(best_q)
+}
+
 /// Classify a Glow Up card's level (`0..=11`) using gamma-invariant features:
-/// - Lv.10 / Lv.11: top-right star brightness relative to the card header background.
-/// - Lv.0..9: sliding-window white-glyph ZNCC across the right half of the level label.
+/// - Lv.0..9: sliding-window white-glyph ZNCC across the right half of the level label (checked
+///   first so a floating 3D bubble over the top-right corner cannot spoof Lv.10/11 on Lv.0..9 cards).
+/// - Lv.10 / Lv.11: top-right star brightness relative to the card header background (label is
+///   localized MAX with no digits, so digit ZNCC stays ~0.44..0.48).
 pub fn classify_rejuv_level(
     bgr: &BgrImage,
     ui: &UiTransform,
@@ -1828,18 +2120,6 @@ pub fn classify_rejuv_level(
     card_dy: f64,
     catalog: &ScanCatalog,
 ) -> LevelReading {
-    let (center_mean, _, star_peak) =
-        region_luma_stats(bgr, ui, card_dx + 216.0, card_dy + 28.0, 12.0, 12.0);
-    let (ref_mean, _, _) = region_luma_stats(bgr, ui, card_dx + 165.0, card_dy + 22.0, 30.0, 14.0);
-    let star_delta = center_mean - ref_mean;
-    if star_delta > 35.0 {
-        let level = if star_peak > 230.0 { 11 } else { 10 };
-        return LevelReading {
-            level,
-            confidence: star_delta,
-        };
-    }
-
     // Resample level text strip to 1:1 design pixels so digit templates match at any window scale.
     const STRIP_W: usize = 56;
     const STRIP_H: usize = 22;
@@ -1918,22 +2198,39 @@ pub fn classify_rejuv_level(
         }
     }
 
+    // Real Lv.0..9 digits score >=0.76 (even at 0.5x scale), while localized MAX text has no digit (~0.44..0.48).
+    if best_score >= 0.72 {
+        return LevelReading {
+            level: best_digit,
+            confidence: best_score,
+        };
+    }
+
+    let (center_mean, _, star_peak) =
+        region_luma_stats(bgr, ui, card_dx + 216.0, card_dy + 28.0, 12.0, 12.0);
+    let (ref_mean, _, _) = region_luma_stats(bgr, ui, card_dx + 165.0, card_dy + 22.0, 30.0, 14.0);
+    let star_delta = center_mean - ref_mean;
+    if star_delta > 35.0 {
+        let level = if star_peak > 230.0 { 11 } else { 10 };
+        return LevelReading {
+            level,
+            confidence: star_delta,
+        };
+    }
+
     // 3-star / light-header Lv.10 cards (MAX + unlit star) can have star_delta in ~15..35;
-    // real Lv.0..9 digits score >=0.85 while localized MAX text has no digit (score ~0.45)
-    // and non-star cards have negative star_peak - ring.
-    if best_score < 0.72 {
-        let (r1, _, _) = region_luma_stats(bgr, ui, card_dx + 196.0, card_dy + 14.0, 12.0, 12.0);
-        let (r2, _, _) = region_luma_stats(bgr, ui, card_dx + 196.0, card_dy + 44.0, 12.0, 12.0);
-        let (r3, _, _) = region_luma_stats(bgr, ui, card_dx + 234.0, card_dy + 44.0, 12.0, 12.0);
-        let ring = (r1 + r2 + r3) / 3.0;
-        let peak_ring = star_peak - ring;
-        if star_delta > 12.0 && peak_ring > 12.0 {
-            let level = if star_peak > 230.0 { 11 } else { 10 };
-            return LevelReading {
-                level,
-                confidence: star_delta,
-            };
-        }
+    // verify the star peaks above its immediate surrounding ring.
+    let (r1, _, _) = region_luma_stats(bgr, ui, card_dx + 196.0, card_dy + 14.0, 12.0, 12.0);
+    let (r2, _, _) = region_luma_stats(bgr, ui, card_dx + 196.0, card_dy + 44.0, 12.0, 12.0);
+    let (r3, _, _) = region_luma_stats(bgr, ui, card_dx + 234.0, card_dy + 44.0, 12.0, 12.0);
+    let ring = (r1 + r2 + r3) / 3.0;
+    let peak_ring = star_peak - ring;
+    if star_delta > 12.0 && peak_ring > 12.0 {
+        let level = if star_peak > 230.0 { 11 } else { 10 };
+        return LevelReading {
+            level,
+            confidence: star_delta,
+        };
     }
 
     LevelReading {
@@ -1942,9 +2239,17 @@ pub fn classify_rejuv_level(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShiftMeasurement {
+    pub disp_px: f64,
+    pub score: f64,
+    /// Peak ZNCC minus strongest runner-up outside `±row_step_px / 2` (guards against periodic row aliasing).
+    pub margin: f64,
+}
+
 /// Measure vertical displacement (in native pixels, sub-pixel accurate via parabolic fit) of a
 /// horizontal reference strip from `prev` inside `curr` by searching upwards from `strip_y`.
-/// Returns `(displacement_px, zncc_score)`.
+#[allow(clippy::too_many_arguments)]
 pub fn measure_vertical_shift(
     prev: &BgrImage,
     curr: &BgrImage,
@@ -1953,11 +2258,12 @@ pub fn measure_vertical_shift(
     strip_w: i32,
     strip_h: i32,
     min_y: i32,
-) -> (f64, f64) {
+    row_step_px: i32,
+) -> ShiftMeasurement {
     let sw = prev.width() as i32;
     let sh = prev.height() as i32;
     if curr.width() as i32 != sw || curr.height() as i32 != sh || strip_w <= 8 || strip_h <= 8 {
-        return (0.0, 0.0);
+        return ShiftMeasurement::default();
     }
     let x0 = strip_x.clamp(0, sw - 1);
     let x1 = (strip_x + strip_w).clamp(x0 + 1, sw);
@@ -1986,10 +2292,12 @@ pub fn measure_vertical_shift(
         }
     };
 
-    // Coarse search every 2px on a 4x4 grid.
+    // Coarse search every 2px on a 4x4 grid, recording all candidates to compute anti-aliasing margin.
     let mut tpl = Vec::new();
     sample_strip(prev_bytes, y0, 4, 4, &mut tpl);
     let mut sample = Vec::with_capacity(tpl.len());
+    let mut coarse: Vec<(i32, f64)> =
+        Vec::with_capacity(((max_search_y - min_search_y) / 2 + 2).max(0) as usize);
     let mut best_y = y0;
     let mut best_score = f64::NEG_INFINITY;
 
@@ -1997,11 +2305,20 @@ pub fn measure_vertical_shift(
     while cand_y >= min_search_y {
         sample_strip(curr_bytes, cand_y, 4, 4, &mut sample);
         let s = zncc_u8(&sample, &tpl);
+        coarse.push((cand_y, s));
         if s > best_score {
             best_score = s;
             best_y = cand_y;
         }
         cand_y -= 2;
+    }
+
+    let excl_radius = (row_step_px / 2).max(16);
+    let mut runner_up = f64::NEG_INFINITY;
+    for &(cy, s) in &coarse {
+        if (cy - best_y).abs() > excl_radius && s > runner_up {
+            runner_up = s;
+        }
     }
 
     // Fine 1px search on a 4x2 grid around best_y, keeping neighbors for parabolic sub-pixel fit.
@@ -2034,7 +2351,142 @@ pub fn measure_vertical_shift(
         }
     }
 
-    (y0 as f64 - refined_y, best_score)
+    let margin = if runner_up.is_finite() {
+        best_score - runner_up
+    } else {
+        best_score.max(0.0)
+    };
+    ShiftMeasurement {
+        disp_px: y0 as f64 - refined_y,
+        score: best_score,
+        margin,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum GridPhaseKind {
+    /// Bright horizontal rarity divider bar centered at `dy = 261.5`.
+    Rejuvenate,
+    /// Card bottom frame drop-shadow edge at `dy = 296.0`.
+    Dress,
+    /// Outfit banner top drop (`dy = 353.8`) + card bottom rise (`dy = 391.8`).
+    SuitList,
+}
+
+fn refine_phase_offset<F>(range: i32, min_contrast: f64, score_fn: F) -> f64
+where
+    F: Fn(f64) -> f64,
+{
+    let count = (2 * range + 1) as usize;
+    let mut vals = Vec::with_capacity(count);
+    let mut best_idx = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    let mut min_val = f64::INFINITY;
+    for (idx, d) in (-range..=range).enumerate() {
+        let v = score_fn(d as f64);
+        vals.push(v);
+        if v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+        if v < min_val {
+            min_val = v;
+        }
+    }
+    if best_val - min_val < min_contrast {
+        return 0.0;
+    }
+    let mut delta = (best_idx as i32 - range) as f64;
+    if best_idx > 0 && best_idx + 1 < vals.len() {
+        let s0 = vals[best_idx - 1];
+        let s1 = vals[best_idx];
+        let s2 = vals[best_idx + 1];
+        let denom = s0 - 2.0 * s1 + s2;
+        if denom < -1e-6 {
+            delta += (0.5 * (s0 - s2) / denom).clamp(-0.5, 0.5);
+        }
+    }
+    delta
+}
+
+/// Lock the predicted vertical row phase to real card horizontal edges (`±6` design px),
+/// eliminating cumulative floating-point drift across long scrolled lists.
+pub fn refine_grid_phase(
+    bgr: &BgrImage,
+    ui: &UiTransform,
+    kind: GridPhaseKind,
+    x0: f64,
+    cols: usize,
+    col_step: f64,
+    row_ys: &[f64],
+) -> f64 {
+    if row_ys.is_empty() || cols == 0 || bgr.width() == 0 || bgr.height() == 0 {
+        return 0.0;
+    }
+    let min_contrast = match kind {
+        GridPhaseKind::Rejuvenate => 15.0,
+        GridPhaseKind::Dress | GridPhaseKind::SuitList => 12.0,
+    };
+    refine_phase_offset(6, min_contrast, |delta| {
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for &ry in row_ys {
+            for col in 0..cols {
+                let cx = x0 + col as f64 * col_step;
+                match kind {
+                    GridPhaseKind::Rejuvenate => {
+                        let y = ry + delta + 261.5;
+                        if y - 7.0 < 0.0 || y + 7.0 >= ui.design_h {
+                            continue;
+                        }
+                        let mut dx = 40.0;
+                        while dx <= 210.0 {
+                            let inner = (sample_luma_design(bgr, ui, cx + dx, y - 2.0)
+                                + sample_luma_design(bgr, ui, cx + dx, y)
+                                + sample_luma_design(bgr, ui, cx + dx, y + 2.0))
+                                / 3.0;
+                            let outer = 0.5
+                                * (sample_luma_design(bgr, ui, cx + dx, y - 6.5)
+                                    + sample_luma_design(bgr, ui, cx + dx, y + 6.5));
+                            sum += inner - outer;
+                            n += 1;
+                            dx += 24.0;
+                        }
+                    }
+                    GridPhaseKind::Dress => {
+                        let y = ry + delta + 296.0;
+                        if y - 3.0 < 0.0 || y + 3.0 >= ui.design_h {
+                            continue;
+                        }
+                        let mut dx = 80.0;
+                        while dx <= 220.0 {
+                            sum += sample_luma_design(bgr, ui, cx + dx, y - 2.5)
+                                - sample_luma_design(bgr, ui, cx + dx, y + 2.5);
+                            n += 1;
+                            dx += 20.0;
+                        }
+                    }
+                    GridPhaseKind::SuitList => {
+                        let y1 = ry + delta + 353.8;
+                        let y2 = ry + delta + 391.8;
+                        if y1 - 3.0 < 0.0 || y2 + 3.0 >= ui.design_h {
+                            continue;
+                        }
+                        let mut dx = 60.0;
+                        while dx <= 240.0 {
+                            sum += (sample_luma_design(bgr, ui, cx + dx, y1 - 2.5)
+                                - sample_luma_design(bgr, ui, cx + dx, y1 + 2.5))
+                                + (sample_luma_design(bgr, ui, cx + dx, y2 + 2.5)
+                                    - sample_luma_design(bgr, ui, cx + dx, y2 - 2.5));
+                            n += 1;
+                            dx += 24.0;
+                        }
+                    }
+                }
+            }
+        }
+        if n > 0 { sum / n as f64 } else { 0.0 }
+    })
 }
 
 #[cfg(test)]
@@ -2354,5 +2806,455 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inset_bounds_ignore_card_frame_borders_on_faint_icons_and_portraits() {
+        // 24x24 card patch: uniform tan interior (155) + bright white side/bottom borders (200)
+        // + small subtle golden necklace pixels inside the interior.
+        let sz = 24usize;
+        let mut cap = vec![155u8; sz * sz * 3];
+        for y in 0..sz {
+            for x in 0..sz {
+                if x == 0 || x == sz - 1 || y == sz - 1 {
+                    let o = (y * sz + x) * 3;
+                    cap[o] = 200;
+                    cap[o + 1] = 195;
+                    cap[o + 2] = 185;
+                }
+            }
+        }
+        let mut tpl_true = vec![0u8; sz * sz * 4];
+        for &(x, y) in &[(7, 14), (8, 14), (7, 15), (8, 15), (12, 9), (13, 9)] {
+            let co = (y * sz + x) * 3;
+            cap[co] = 190;
+            cap[co + 1] = 178;
+            cap[co + 2] = 148;
+            let to = (y * sz + x) * 4;
+            tpl_true[to] = 190;
+            tpl_true[to + 1] = 178;
+            tpl_true[to + 2] = 148;
+            tpl_true[to + 3] = 255;
+        }
+        let mut tpl_dark_bar = vec![0u8; sz * sz * 4];
+        for y in 9..15 {
+            for x in 5..19 {
+                let to = (y * sz + x) * 4;
+                tpl_dark_bar[to] = 70;
+                tpl_dark_bar[to + 1] = 65;
+                tpl_dark_bar[to + 2] = 60;
+                tpl_dark_bar[to + 3] = 255;
+            }
+        }
+
+        let inset = IconBounds::new(2, 22, 1, 22);
+        let bg = estimate_region_vertical_bg(&cap, sz, inset.x0, inset.x1, inset.y0, inset.y1);
+        let s_true = score_icon(&cap, bg, &tpl_true, sz, inset, 0.0);
+        let s_bar = score_icon(&cap, bg, &tpl_dark_bar, sz, inset, 0.0);
+        assert!(
+            s_true > 0.95 && s_true - s_bar > 0.80,
+            "inset icon match failed: true={s_true:.3}, distractor={s_bar:.3}"
+        );
+
+        // 16x24 portrait patch: dark arch top (y < 2) + bright vertical frames (x = 0, 15)
+        // + subtle pastel silhouette inside the card interior.
+        let (pw, ph) = (16usize, 24usize);
+        let mut pcap = vec![205u8; pw * ph * 3];
+        for y in 0..ph {
+            for x in 0..pw {
+                let o = (y * pw + x) * 3;
+                if y < 2 {
+                    pcap[o] = 140;
+                    pcap[o + 1] = 130;
+                    pcap[o + 2] = 120;
+                } else if x == 0 || x == pw - 1 {
+                    pcap[o] = 235;
+                    pcap[o + 1] = 232;
+                    pcap[o + 2] = 225;
+                }
+            }
+        }
+        let mut ptpl = vec![0u8; pw * ph * 4];
+        for y in 4..17 {
+            for x in 5..11 {
+                let co = (y * pw + x) * 3;
+                pcap[co] = 222;
+                pcap[co + 1] = 216;
+                pcap[co + 2] = 214;
+                let to = (y * pw + x) * 4;
+                ptpl[to] = 222;
+                ptpl[to + 1] = 216;
+                ptpl[to + 2] = 214;
+                ptpl[to + 3] = 255;
+            }
+        }
+        let pbg = estimate_suit_interior_bg(&pcap, pw, ph, 17);
+        let ps = score_suit_portrait(&pcap, pbg, &ptpl, pw, ph, 17);
+        assert!(
+            ps > 0.99,
+            "pastel portrait with arch/borders should score > 0.99, got {ps:.3}"
+        );
+    }
+
+    #[test]
+    fn vertical_bg_detrends_card_gradient_on_faint_icons() {
+        let sz = 24usize;
+        let mut cap = vec![0u8; sz * sz * 3];
+        for y in 0..sz {
+            let base = (195.0 - y as f64 * 2.0).round() as u8;
+            for x in 0..sz {
+                let o = (y * sz + x) * 3;
+                cap[o] = base;
+                cap[o + 1] = base.saturating_sub(10);
+                cap[o + 2] = base.saturating_sub(20);
+            }
+        }
+        let mut tpl = vec![0u8; sz * sz * 4];
+        for &(x, y) in &[(10, 10), (11, 10), (10, 11), (11, 11), (12, 12), (13, 12)] {
+            let co = (y * sz + x) * 3;
+            cap[co] = 235;
+            cap[co + 1] = 210;
+            cap[co + 2] = 150;
+            let to = (y * sz + x) * 4;
+            tpl[to] = 235;
+            tpl[to + 1] = 210;
+            tpl[to + 2] = 150;
+            tpl[to + 3] = 255;
+        }
+        let inset = IconBounds::new(2, 22, 1, 22);
+        let grad_bg = estimate_region_vertical_bg(&cap, sz, inset.x0, inset.x1, inset.y0, inset.y1);
+        let flat_bg = VerticalBg::flat(estimate_border_bg(&cap, sz, sz));
+        let s_grad = score_icon(&cap, grad_bg, &tpl, sz, inset, 0.0);
+        let s_flat = score_icon(&cap, flat_bg, &tpl, sz, inset, 0.0);
+        assert!(
+            s_grad > 0.98 && s_grad > s_flat + 0.20,
+            "gradient bg should beat flat bg on faint icon: grad={s_grad:.3}, flat={s_flat:.3}"
+        );
+    }
+
+    #[test]
+    fn scrollbar_handles_faded_bottom_track_and_long_thumb_and_phase_lock() {
+        let ui = UiTransform::new(960, 2000); // 1920x4000 design space
+        let w = ui.width as usize;
+        let h = ui.height as usize;
+
+        // Paint dark backdrop + scrollbar where bottom fade dims everything below y=3700 unless at true bottom.
+        let paint_sb = |thumb_y0: f64, thumb_y1: f64, track_end: f64| -> BgrImage {
+            let mut raw = vec![110u8; w * h * 3];
+            let x_mid = ui.px(1881.0).round() as usize;
+            for y in 0..h {
+                let dy = y as f64 / ui.scale;
+                if !(136.0..=track_end).contains(&dy) {
+                    continue;
+                }
+                let val = if dy >= thumb_y0 && dy <= thumb_y1 {
+                    215u8
+                } else {
+                    60u8
+                };
+                for x in (x_mid.saturating_sub(2))..=(x_mid + 2).min(w - 1) {
+                    let o = (y * w + x) * 3;
+                    raw[o] = val;
+                    raw[o + 1] = val;
+                    raw[o + 2] = val;
+                }
+            }
+            BgrImage::from_raw(w, h, raw)
+        };
+
+        // Barely scrollable list (~1.05 pages): long bright thumb ends in bottom fade with 0 visible dark track.
+        // Must report `present = true, at_top = true, at_bottom = false` so bottom fade is respected and it scrolls.
+        let barely_scrollable = paint_sb(146.0, 3720.0, 3720.0);
+        let sb_bare = detect_scrollbar(&barely_scrollable, &ui, 1881.0, 136.0, ui.design_h - 4.0);
+        assert!(sb_bare.present && sb_bare.at_top && !sb_bare.at_bottom);
+
+        // Non-scrollable screen with a short bright UI highlight (120d) and 0 dark track must stay `present = false`.
+        let mut stray_glow_raw = vec![110u8; w * h * 3];
+        let x_mid = ui.px(1881.0).round() as usize;
+        for y in 0..h {
+            let dy = y as f64 / ui.scale;
+            if (3800.0..=3920.0).contains(&dy) {
+                for x in (x_mid.saturating_sub(2))..=(x_mid + 2).min(w - 1) {
+                    let o = (y * w + x) * 3;
+                    stray_glow_raw[o] = 215;
+                    stray_glow_raw[o + 1] = 215;
+                    stray_glow_raw[o + 2] = 215;
+                }
+            }
+        }
+        let sb_glow = detect_scrollbar(
+            &BgrImage::from_raw(w, h, stray_glow_raw),
+            &ui,
+            1881.0,
+            136.0,
+            ui.design_h - 4.0,
+        );
+        assert!(!sb_glow.present);
+
+        // Non-scrollable screen with a floating 3D bubble crossing the scrollbar x (~20d dark + ~20d bright rim):
+        // must stay `present = false` instead of triggering false scroll attempts.
+        let mut bubble_raw = vec![110u8; w * h * 3];
+        for y in 0..h {
+            let dy = y as f64 / ui.scale;
+            let val = if (3400.0..=3420.0).contains(&dy) {
+                Some(60u8)
+            } else if (3424.0..=3444.0).contains(&dy) {
+                Some(215u8)
+            } else {
+                None
+            };
+            if let Some(v) = val {
+                for x in (x_mid.saturating_sub(2))..=(x_mid + 2).min(w - 1) {
+                    let o = (y * w + x) * 3;
+                    bubble_raw[o] = v;
+                    bubble_raw[o + 1] = v;
+                    bubble_raw[o + 2] = v;
+                }
+            }
+        }
+        let sb_bubble = detect_scrollbar(
+            &BgrImage::from_raw(w, h, bubble_raw),
+            &ui,
+            1881.0,
+            136.0,
+            ui.design_h - 4.0,
+        );
+        assert!(!sb_bubble.present);
+
+        // Penultimate page where bottom fade cuts thumb at y=3720 and hides track below (below=0):
+        // must NOT falsely report `at_bottom = true` when viewport bottom is 3996.
+        let penult = paint_sb(2600.0, 3720.0, 3720.0);
+        let sb_penult = detect_scrollbar(&penult, &ui, 1881.0, 136.0, ui.design_h - 4.0);
+        assert!(sb_penult.present && !sb_penult.at_bottom);
+
+        // True bottom: bottom fade turns off and bright thumb reaches 3986 (within 24d of 3996).
+        let at_bot = paint_sb(2860.0, 3986.0, 3986.0);
+        let sb_bot = detect_scrollbar(&at_bot, &ui, 1881.0, 136.0, ui.design_h - 4.0);
+        assert!(sb_bot.present && sb_bot.at_bottom && sb_bot.track_below_thumb == 0);
+
+        // Standard 1080p penultimate page: 7.5% fade cuts thumb at ~1037 while real bottom is 1066 (sb_bot=1076).
+        let ui_1080 = UiTransform::new(1920, 1080);
+        let paint_1080 = |thumb_y0: f64, thumb_y1: f64| -> BgrImage {
+            let mut raw = vec![110u8; 1920 * 1080 * 3];
+            for y in 136..=(thumb_y1 as usize).min(1079) {
+                let val = if (y as f64) >= thumb_y0 { 215u8 } else { 60u8 };
+                for x in 1879..=1883 {
+                    let o = (y * 1920 + x) * 3;
+                    raw[o] = val;
+                    raw[o + 1] = val;
+                    raw[o + 2] = val;
+                }
+            }
+            BgrImage::from_raw(1920, 1080, raw)
+        };
+        let sb_1080_penult =
+            detect_scrollbar(&paint_1080(800.0, 1037.0), &ui_1080, 1881.0, 136.0, 1076.0);
+        assert!(sb_1080_penult.present && !sb_1080_penult.at_bottom);
+        let sb_1080_bot =
+            detect_scrollbar(&paint_1080(830.0, 1066.0), &ui_1080, 1881.0, 136.0, 1076.0);
+        assert!(sb_1080_bot.present && sb_1080_bot.at_bottom);
+
+        // Phase-lock test: draw bright horizontal divider bars at true_y + 261.5 (Rejuvenate).
+        let mut grid_raw = vec![50u8; w * h * 3];
+        let true_y = 140.0;
+        for row in 0..4 {
+            let bar_y = true_y + row as f64 * 368.0 + 261.5;
+            for y in 0..h {
+                let dy = y as f64 / ui.scale;
+                if (dy - bar_y).abs() <= 2.5 {
+                    for x in 120..900 {
+                        let o = (y * w + x) * 3;
+                        grid_raw[o] = 220;
+                        grid_raw[o + 1] = 220;
+                        grid_raw[o + 2] = 220;
+                    }
+                }
+            }
+        }
+        let grid_img = BgrImage::from_raw(w, h, grid_raw);
+        let perturbed_rows: Vec<f64> = (0..4).map(|r| true_y + 4.0 + r as f64 * 368.0).collect();
+        let corr = refine_grid_phase(
+            &grid_img,
+            &ui,
+            GridPhaseKind::Rejuvenate,
+            238.0,
+            6,
+            264.0,
+            &perturbed_rows,
+        );
+        assert!(
+            (corr + 4.0).abs() <= 0.6,
+            "expected phase correction ~-4.0, got {corr:.2}"
+        );
+    }
+
+    #[test]
+    fn detect_dress_quality_classifies_rarity_ribbons_and_rejects_parchment() {
+        let ui = UiTransform::new(960, 2000);
+        let w = ui.width as usize;
+        let h = ui.height as usize;
+
+        let make_card = |ribbon_rgb: [u8; 3]| -> BgrImage {
+            let mut raw = vec![0u8; w * h * 3];
+            for y in 0..h {
+                let dy = y as f64 / ui.scale;
+                let rgb = if (379.0..=388.0).contains(&dy) {
+                    ribbon_rgb
+                } else {
+                    [220, 205, 185] // warm parchment
+                };
+                for x in 0..w {
+                    let o = (y * w + x) * 3;
+                    raw[o] = rgb[2];
+                    raw[o + 1] = rgb[1];
+                    raw[o + 2] = rgb[0];
+                }
+            }
+            BgrImage::from_raw(w, h, raw)
+        };
+
+        // Card at (303, 100) -> ribbon at y=379..388 (card_dy + 279..288)
+        assert_eq!(
+            detect_dress_quality(&make_card([244, 166, 176]), &ui, 303.0, 100.0),
+            Some(5)
+        );
+        assert_eq!(
+            detect_dress_quality(&make_card([194, 171, 205]), &ui, 303.0, 100.0),
+            Some(4)
+        );
+        assert_eq!(
+            detect_dress_quality(&make_card([180, 196, 212]), &ui, 303.0, 100.0),
+            Some(3)
+        );
+        assert_eq!(
+            detect_dress_quality(&make_card([206, 168, 132]), &ui, 303.0, 100.0),
+            Some(2)
+        );
+        assert_eq!(
+            detect_dress_quality(&make_card([220, 205, 185]), &ui, 303.0, 100.0),
+            None
+        );
+    }
+
+    #[test]
+    fn measure_vertical_shift_reports_margin_against_periodic_rows() {
+        let (w, h) = (320usize, 600usize);
+        let row_step = 100i32;
+
+        // Distinct non-repeating texture across rows -> strong positive margin.
+        let mut prev_unique = vec![128u8; w * h * 3];
+        let mut curr_unique = vec![128u8; w * h * 3];
+        let shift = 140usize;
+        for y in 0..h {
+            for x in 0..w {
+                let v = (((x * 13 + y * 29 + (y / 40) * 97 + (x * y) / 17) % 200) + 20) as u8;
+                let o = (y * w + x) * 3;
+                prev_unique[o] = v;
+                prev_unique[o + 1] = v;
+                prev_unique[o + 2] = v;
+                if y >= shift {
+                    let dst = ((y - shift) * w + x) * 3;
+                    curr_unique[dst] = v;
+                    curr_unique[dst + 1] = v;
+                    curr_unique[dst + 2] = v;
+                }
+            }
+        }
+        let m_unique = measure_vertical_shift(
+            &BgrImage::from_raw(w, h, prev_unique),
+            &BgrImage::from_raw(w, h, curr_unique),
+            20,
+            300,
+            280,
+            120,
+            40,
+            row_step,
+        );
+        assert!(
+            (m_unique.disp_px - shift as f64).abs() <= 1.0
+                && m_unique.score > 0.98
+                && m_unique.margin > 0.40,
+            "unexpected unique shift: {m_unique:?}"
+        );
+
+        // Strictly periodic pattern every `row_step` -> runner-up ties peak (margin ~ 0).
+        let mut periodic = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let py = y % (row_step as usize);
+            for x in 0..w {
+                let v = (((x * 17 + py * 31) % 200) + 20) as u8;
+                let o = (y * w + x) * 3;
+                periodic[o] = v;
+                periodic[o + 1] = v;
+                periodic[o + 2] = v;
+            }
+        }
+        let img_p = BgrImage::from_raw(w, h, periodic);
+        let m_periodic = measure_vertical_shift(&img_p, &img_p, 20, 300, 280, 120, 40, row_step);
+        assert!(
+            m_periodic.score > 0.98 && m_periodic.margin < 0.02,
+            "periodic pattern should report near-zero margin: {m_periodic:?}"
+        );
+    }
+
+    #[test]
+    fn classify_rejuv_level_prefers_crisp_digit_over_top_right_bubble() {
+        let mut digits = [[0u8; 4]; 10];
+        // Synthetic 2x2 templates where digit 0 has an active diagonal.
+        digits[0] = [255, 10, 10, 255];
+        for (idx, tpl) in digits.iter_mut().enumerate().skip(1) {
+            *tpl = [10, 255, if idx % 2 == 0 { 255 } else { 10 }, 10];
+        }
+        let catalog = ScanCatalog {
+            meta: CatalogMetadata::default(),
+            icon_sz: 1,
+            suit_w: 1,
+            suit_h: 1,
+            digit_w: 2,
+            digit_h: 2,
+            q_w: 1,
+            q_h: 1,
+            digits: std::array::from_fn(|i| digits[i].to_vec()),
+            make_question: vec![0],
+            icon_pool: Vec::new(),
+            rejuv_categories: Vec::new(),
+            suits: Vec::new(),
+            rare_pieces: Vec::new(),
+            aromas: Vec::new(),
+            momo_cloaks: Vec::new(),
+        };
+
+        let ui = UiTransform::new(1920, 1080);
+        let (w, h) = (1920usize, 1080usize);
+        let (card_dx, card_dy) = (238.0, 136.0);
+        let mut raw = vec![60u8; w * h * 3];
+
+        // Paint a bright 3D bubble over the top-right star box (star_delta = 140 >> 35).
+        for y in (card_dy as usize + 28)..(card_dy as usize + 40) {
+            for x in (card_dx as usize + 216)..(card_dx as usize + 228) {
+                let o = (y * w + x) * 3;
+                raw[o..o + 3].copy_from_slice(&[200, 200, 200]);
+            }
+        }
+
+        // Without any digit (localized MAX), top-right star classifies as Lv.10.
+        let img_max = BgrImage::from_raw(w, h, raw.clone());
+        let r_max = classify_rejuv_level(&img_max, &ui, card_dx, card_dy, &catalog);
+        assert_eq!(r_max.level, 10);
+
+        // With digit 0 present in the level strip, digit match beats the top-right bubble.
+        let gx = card_dx as usize + 145;
+        let gy = card_dy as usize + 224;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let v = digits[0][dy * 2 + dx];
+                let o = ((gy + dy) * w + (gx + dx)) * 3;
+                raw[o..o + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let img_lv0 = BgrImage::from_raw(w, h, raw);
+        let r_lv0 = classify_rejuv_level(&img_lv0, &ui, card_dx, card_dy, &catalog);
+        assert_eq!(r_lv0.level, 0);
+        assert!(r_lv0.confidence > 0.99);
     }
 }
