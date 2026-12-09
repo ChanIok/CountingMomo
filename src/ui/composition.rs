@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, HDC, InvalidateRect,
+    BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, HBRUSH, InvalidateRect,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
@@ -475,9 +476,25 @@ pub fn recover(state: &AppState) -> Result<bool, Error> {
     Ok(true)
 }
 
-pub fn clear_backing(hwnd: HWND, dc: HDC) {
+pub struct PaintGuard {
+    hwnd: HWND,
+    ps: PAINTSTRUCT,
+}
+
+impl Drop for PaintGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { EndPaint(self.hwnd, &self.ps) };
+    }
+}
+
+/// Calls `BeginPaint` and clears the GDI backing surface, guaranteeing `EndPaint` on drop
+/// even if DirectComposition painting unwinds.
+pub fn begin_paint(hwnd: HWND) -> PaintGuard {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = unsafe { BeginPaint(hwnd, &mut ps) };
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut client) };
     let brush = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
     let _ = unsafe { FillRect(dc, &client, brush) };
+    PaintGuard { hwnd, ps }
 }

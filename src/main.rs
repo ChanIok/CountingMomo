@@ -12,7 +12,6 @@ use std::process::ExitCode;
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
-use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, SHOW_WINDOW_CMD,
     SW_SHOWDEFAULT, ShowWindow, TranslateMessage,
@@ -20,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::core::{AppState, error, i18n, initializer, shutdown, startup, with_detail};
+use crate::utils::apartment::Apartment;
 use crate::utils::string::to_wide;
 
 fn command_line_arguments() -> Vec<u16> {
@@ -110,26 +110,33 @@ fn run_application(state: &AppState, arguments: &[u16], show_command: i32) -> i3
 }
 
 fn main() -> ExitCode {
-    if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_err() {
-        let text = to_wide(&i18n::text_error(
-            i18n::system_language(),
-            &with_detail(error("error.unexpected"), "RoInitialize failed"),
-        ));
-        unsafe {
-            MessageBoxW(
-                None,
-                PCWSTR(text.as_ptr()),
-                w!("CountingMomo"),
-                MB_OK | MB_ICONERROR,
-            );
+    let _apartment = match Apartment::init_sta() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let text = to_wide(&i18n::text_error(
+                i18n::system_language(),
+                &with_detail(
+                    error("error.unexpected"),
+                    format!("RoInitialize: {:08X}", err.code().0 as u32),
+                ),
+            ));
+            unsafe {
+                MessageBoxW(
+                    None,
+                    PCWSTR(text.as_ptr()),
+                    w!("CountingMomo"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            return ExitCode::from(1);
         }
-        return ExitCode::from(1);
-    }
+    };
 
     let arguments = command_line_arguments();
     let show_command = startup_show_command();
 
     // Keep AppState pinned at a stable heap address for the entire Win32 message loop lifetime.
+    // Declared after `_apartment` so all COM/WinRT objects drop before `RoUninitialize`.
     let state = Box::new(AppState::default());
     let run_result = catch_unwind(AssertUnwindSafe(|| {
         run_application(&state, &arguments, show_command)
@@ -167,6 +174,5 @@ fn main() -> ExitCode {
         }
     };
 
-    unsafe { RoUninitialize() };
     ExitCode::from(exit_code as u8)
 }

@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, PAINTSTRUCT,
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WindowsProgramming::MulDiv;
@@ -280,19 +279,18 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            composition::clear_backing(hwnd, hdc);
-            let should_paint = {
-                let sw = state.status_window.borrow();
-                !sw.graphics_failed && (sw.redraw || sw.repaint_buttons)
+            let painted = {
+                let _paint = composition::begin_paint(hwnd);
+                let should_paint = {
+                    let sw = state.status_window.borrow();
+                    !sw.graphics_failed && (sw.redraw || sw.repaint_buttons)
+                };
+                if should_paint {
+                    paint_with_recovery(state)
+                } else {
+                    Ok(())
+                }
             };
-            let painted = if should_paint {
-                paint_with_recovery(state)
-            } else {
-                Ok(())
-            };
-            let _ = unsafe { EndPaint(hwnd, &ps) };
             if let Err(err) = painted {
                 failed(state, err);
             }
