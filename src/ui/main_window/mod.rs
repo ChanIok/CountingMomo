@@ -38,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
     WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LEFT, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -115,6 +115,7 @@ pub struct State {
     pub copied_mode: Option<scan::ScanMode>,
     pub closing: bool,
     pub hwnd: HWND,
+    active: bool,
     pub taskbar_message: u32,
     pub taskbar: Option<ITaskbarList3>,
     pub taskbar_progress: TBPFLAG,
@@ -130,6 +131,7 @@ pub struct State {
     pub view: View,
     pub layout: Layout,
     pub composition: composition::Host,
+    acrylic: backdrop::Acrylic,
     pub buttons: button::State,
     pub focused: Action,
     pub recording_stop_key: bool,
@@ -146,6 +148,7 @@ impl Default for State {
             copied_mode: None,
             closing: false,
             hwnd: HWND::default(),
+            active: false,
             taskbar_message: 0,
             taskbar: None,
             taskbar_progress: TBPF_NOPROGRESS,
@@ -164,6 +167,7 @@ impl Default for State {
             },
             layout: Layout::default(),
             composition: composition::Host::default(),
+            acrylic: backdrop::Acrylic::default(),
             buttons: button::State::default(),
             focused: Action::None,
             recording_stop_key: false,
@@ -185,10 +189,12 @@ impl Drop for State {
                 let _ = unsafe { ReleaseCapture() };
             }
             self.composition = composition::Host::default();
+            self.acrylic.detach();
             let _ = unsafe { KillTimer(Some(self.hwnd), 1) };
             let _ = unsafe { DestroyWindow(self.hwnd) };
             self.hwnd = HWND::default();
         }
+        std::mem::take(&mut self.acrylic).shutdown();
     }
 }
 
@@ -773,11 +779,20 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            let active_state = (wparam.0 & 0xFFFF) as u32;
-            let should_cancel = {
-                let mw = state.main_window.borrow();
-                !mw.closing && active_state == WA_INACTIVE && mw.composition.target.is_some()
+            let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            let (should_cancel, redraw) = {
+                let mut mw = state.main_window.borrow_mut();
+                let redraw = mw.active != active && mw.acrylic.visible;
+                mw.active = active;
+                mw.redraw |= redraw;
+                (
+                    !mw.closing && !active && mw.composition.target.is_some(),
+                    redraw,
+                )
             };
+            if redraw {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
             if should_cancel {
                 let cancelled = {
                     let mut mw = state.main_window.borrow_mut();
@@ -796,7 +811,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     failed(state, err);
                     return LRESULT(0);
                 }
-            } else if active_state != WA_INACTIVE && !state.main_window.borrow().closing {
+            } else if active && !state.main_window.borrow().closing {
                 refresh_catalog_status(state);
                 catalog_update::start_auto(state);
             }
@@ -1068,7 +1083,9 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             if unsafe { GetCapture() } == hwnd {
                 let _ = unsafe { ReleaseCapture() };
             }
-            state.main_window.borrow_mut().composition = composition::Host::default();
+            let mut mw = state.main_window.borrow_mut();
+            mw.composition = composition::Host::default();
+            mw.acrylic.detach();
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -1184,6 +1201,7 @@ pub fn update_theme(state: &AppState) -> Result<(), Error> {
 
     {
         let mut mw = state.main_window.borrow_mut();
+        mw.acrylic.apply_theme(&colors);
         mw.redraw = true;
         mw.repaint_buttons = true;
     }
@@ -1298,7 +1316,7 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     let title = to_wide(&i18n::tr(state, "app.name"));
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_LEFT,
+            WS_EX_NOREDIRECTIONBITMAP,
             CLASS_NAME,
             PCWSTR(title.as_ptr()),
             FIXED_WINDOW_STYLE,
@@ -1342,7 +1360,13 @@ pub fn create(state: &AppState) -> Result<(), Error> {
         )
     };
 
-    state.main_window.borrow_mut().catalog_status = scan::catalog::inspect_metadata();
+    let acrylic = backdrop::Acrylic::new(hwnd);
+    let catalog_status = scan::catalog::inspect_metadata();
+    {
+        let mut mw = state.main_window.borrow_mut();
+        mw.acrylic = acrylic;
+        mw.catalog_status = catalog_status;
+    }
     update_theme(state)?;
     layout::update(state);
     refresh(state);
@@ -1446,6 +1470,8 @@ pub fn destroy(state: &AppState) {
     if !hwnd.0.is_null() {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
+    let acrylic = std::mem::take(&mut state.main_window.borrow_mut().acrylic);
+    acrylic.shutdown();
 }
 
 #[cfg(test)]
@@ -1459,6 +1485,21 @@ mod tests {
 
     fn pack_point(x: i32, y: i32) -> LPARAM {
         LPARAM(((y as u16 as usize) << 16 | (x as u16 as usize)) as isize)
+    }
+
+    #[test]
+    fn dropping_state_detaches_and_destroys_live_window() {
+        let _apartment = Apartment::init_sta().expect("WinRT STA init");
+        let state = Box::new(AppState::default());
+        theme::initialize(&state).expect("theme init");
+        composition::initialize(&state).expect("comp init");
+        create(&state).expect("main window create");
+        let hwnd = state.main_window.borrow().hwnd;
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+
+        // The fallback destructor must release both composition targets before leaving the STA.
+        drop(state);
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
     }
 
     #[test]

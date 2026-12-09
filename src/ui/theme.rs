@@ -2,6 +2,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
+use material_colors::color::Rgb;
+use material_colors::contrast::ratio_of_tones;
+use material_colors::hct::{Hct, HctSolver};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
@@ -30,6 +33,7 @@ pub mod radius {
 pub struct Palette {
     pub dark: bool,
     pub high_contrast: bool,
+    pub transparency_allowed: bool,
     pub canvas: D2D1_COLOR_F,
     pub island: D2D1_COLOR_F,
     pub sub: D2D1_COLOR_F,
@@ -64,6 +68,7 @@ pub struct State {
     settings: Option<UISettings>,
     notification: Option<Arc<Mutex<NotificationTarget>>>,
     changed: Option<i64>,
+    effects_changed: Option<i64>,
     pub colors: Palette,
 }
 
@@ -77,6 +82,10 @@ impl Drop for State {
         }
         if let (Some(token), Some(settings)) = (self.changed.take(), self.settings.as_ref()) {
             let _ = settings.RemoveColorValuesChanged(token);
+        }
+        if let (Some(token), Some(settings)) = (self.effects_changed.take(), self.settings.as_ref())
+        {
+            let _ = settings.RemoveAdvancedEffectsEnabledChanged(token);
         }
     }
 }
@@ -116,58 +125,65 @@ fn personalize_dword(key: PCWSTR, default_value: u32) -> u32 {
     value
 }
 
-fn luminance(value: D2D1_COLOR_F) -> f64 {
-    let linear = |channel: f32| -> f64 {
-        let c = channel as f64;
-        if channel <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
+fn apply_neutral_surfaces(colors: &mut Palette, seed: Rgb) {
+    const MAX_TINT_STRENGTH: f64 = 0.25;
+
+    let hct = Hct::new(seed);
+    let spread = seed.red.max(seed.green).max(seed.blue) - seed.red.min(seed.green).min(seed.blue);
+    let chroma = hct.get_chroma().min(6.0);
+    // Fade toward actual gray when the accent has too little color for a useful hue.
+    let strength = MAX_TINT_STRENGTH * (f64::from(spread) / 32.0).min(1.0);
+    let mix = |gray: u8, tint: u8| {
+        (f64::from(gray) + (f64::from(tint) - f64::from(gray)) * strength).round() as u8
     };
-    0.2126 * linear(value.r) + 0.7152 * linear(value.g) + 0.0722 * linear(value.b)
-}
 
-fn contrast(first: D2D1_COLOR_F, second: D2D1_COLOR_F) -> f64 {
-    let l1 = luminance(first);
-    let l2 = luminance(second);
-    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
-}
-
-fn apply_accent(colors: &mut Palette, settings: &UISettings) -> windows::core::Result<()> {
-    const TYPES: [UIColorType; 7] = [
-        UIColorType::AccentDark3,
-        UIColorType::AccentDark2,
-        UIColorType::AccentDark1,
-        UIColorType::Accent,
-        UIColorType::AccentLight1,
-        UIColorType::AccentLight2,
-        UIColorType::AccentLight3,
-    ];
-    let mut shades = [D2D1_COLOR_F::default(); 7];
-    for (slot, color_type) in shades.iter_mut().zip(TYPES) {
-        let value = settings.GetColorValue(color_type)?;
-        *slot = rgba(
-            value.R as f32 / 255.0,
-            value.G as f32 / 255.0,
-            value.B as f32 / 255.0,
-            1.0,
+    let dark = colors.dark;
+    let surface = |light_tone, dark_tone| {
+        let tone = if dark { dark_tone } else { light_tone };
+        let gray = Rgb::from_lstar(tone);
+        let tint = HctSolver::solve_to_rgb(hct.get_hue(), chroma, tone);
+        let neutral = Rgb::new(
+            mix(gray.red, tint.red),
+            mix(gray.green, tint.green),
+            mix(gray.blue, tint.blue),
         );
-    }
-
-    let mut base: usize = if colors.dark { 5 } else { 2 };
-    colors.accent = shades[base];
-    let black = rgb_hex(0x000000);
-    let white = rgb_hex(0xFFFFFF);
-    colors.accent_text = if contrast(colors.accent, black) >= contrast(colors.accent, white) {
-        black
-    } else {
-        white
+        rgb_hex(neutral.as_u32())
     };
-    while !colors.dark && base > 0 && contrast(shades[base], colors.accent_text) < 4.5 {
-        base -= 1;
-        colors.accent = shades[base];
+
+    // Keep the surface hierarchy through per-role tones (light, dark).
+    colors.canvas = surface(95.5, 5.8);
+    colors.island = surface(100.0, 12.5);
+    colors.sub = surface(96.5, 17.0);
+    colors.tab_active = surface(94.1, 19.5);
+    colors.segment_selected = surface(100.0, 25.1);
+    colors.hover_island = surface(96.2, 16.0);
+}
+
+fn accent_text(accent: Rgb) -> Rgb {
+    let tone = accent.as_lstar();
+    if ratio_of_tones(tone, 0.0) >= ratio_of_tones(tone, 100.0) {
+        Rgb::new(0, 0, 0)
+    } else {
+        Rgb::new(255, 255, 255)
     }
+}
+
+fn apply_system_colors(colors: &mut Palette, settings: &UISettings) -> windows::core::Result<()> {
+    let system_color = |kind| {
+        settings
+            .GetColorValue(kind)
+            .map(|color| Rgb::new(color.R, color.G, color.B))
+    };
+    let seed = system_color(UIColorType::Accent)?;
+    let accent = system_color(if colors.dark {
+        UIColorType::AccentLight2
+    } else {
+        UIColorType::AccentDark1
+    })?;
+    apply_neutral_surfaces(colors, seed);
+
+    colors.accent = rgb_hex(accent.as_u32());
+    colors.accent_text = rgb_hex(accent_text(accent).as_u32());
     colors.accent_hover = rgba(1.0, 1.0, 1.0, 0.10);
     colors.accent_pressed = rgba(0.0, 0.0, 0.0, 0.16);
     Ok(())
@@ -210,10 +226,12 @@ pub fn watch(state: &AppState, target: HWND, message: u32) -> Result<(), Error> 
             format!("ColorValuesChanged: {}", err.message()),
         )
     })?;
+    let effects_changed = settings.AdvancedEffectsEnabledChanged(&handler).ok();
 
     {
         let mut theme = state.theme.borrow_mut();
         theme.changed = Some(token);
+        theme.effects_changed = effects_changed;
         theme.notification = Some(notification);
     }
 
@@ -229,16 +247,25 @@ pub fn watch(state: &AppState, target: HWND, message: u32) -> Result<(), Error> 
 }
 
 pub fn shutdown(state: &AppState) {
-    let (token, settings) = {
+    let (token, effects_token, settings) = {
         let mut theme = state.theme.borrow_mut();
         if let Some(notification) = &theme.notification {
             notification.lock().unwrap().hwnd = 0;
         }
         theme.notification = None;
-        (theme.changed.take(), theme.settings.clone())
+        (
+            theme.changed.take(),
+            theme.effects_changed.take(),
+            theme.settings.clone(),
+        )
     };
-    if let (Some(token), Some(settings)) = (token, settings) {
-        let _ = settings.RemoveColorValuesChanged(token);
+    if let Some(settings) = settings {
+        if let Some(token) = token {
+            let _ = settings.RemoveColorValuesChanged(token);
+        }
+        if let Some(token) = effects_token {
+            let _ = settings.RemoveAdvancedEffectsEnabledChanged(token);
+        }
     }
 }
 
@@ -264,12 +291,6 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
     let mut result = Palette {
         dark,
         high_contrast,
-        canvas: rgb_hex(if dark { 0x111316 } else { 0xF1F2F5 }),
-        island: rgb_hex(if dark { 0x181B20 } else { 0xFFFFFF }),
-        sub: rgb_hex(if dark { 0x1F232A } else { 0xF4F5F8 }),
-        tab_active: rgb_hex(if dark { 0x262B34 } else { 0xECEEF3 }),
-        segment_selected: rgb_hex(if dark { 0x353C48 } else { 0xFFFFFF }),
-        hover_island: rgb_hex(if dark { 0x22262E } else { 0xF3F4F7 }),
         hover_canvas: if dark {
             rgba(1.0, 1.0, 1.0, 0.07)
         } else {
@@ -335,10 +356,11 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
             .settings
             .clone()
             .ok_or_else(|| with_detail(error("error.unexpected"), "theme settings missing"))?;
-        apply_accent(&mut result, &settings).map_err(|err| {
+        result.transparency_allowed = settings.AdvancedEffectsEnabled().unwrap_or(false);
+        apply_system_colors(&mut result, &settings).map_err(|err| {
             with_detail(
                 error("error.unexpected"),
-                format!("apply_accent: {}", err.message()),
+                format!("apply_system_colors: {}", err.message()),
             )
         })?;
     }
@@ -349,4 +371,22 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
 
 pub fn resolve(state: &AppState) -> Palette {
     state.theme.borrow().colors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rgb, accent_text, ratio_of_tones};
+
+    #[test]
+    fn system_accent_text_has_readable_contrast() {
+        for hex in [0xFFFF00, 0x767676, 0x004B76] {
+            let fill = Rgb::from_u32(hex);
+            let text = accent_text(fill);
+            let contrast = ratio_of_tones(fill.as_lstar(), text.as_lstar());
+            assert!(
+                contrast >= 4.5,
+                "accent #{hex:06X} button contrast {contrast:.2}:1"
+            );
+        }
+    }
 }
