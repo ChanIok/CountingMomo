@@ -10,21 +10,13 @@ use crate::features::scan::menu::{self, Catalog, Group, Icon};
 use crate::features::scan::pages;
 use crate::features::scan::progress::publish_progress;
 use crate::features::scan::state::{ScanControl, Session, WorkerContext};
-use crate::features::scan::types::{CategorySummary, ScanMode, Stage};
+use crate::features::scan::types::{CategorySummary, Stage};
 use crate::features::window;
 
 const FRAME_TIMEOUT: f64 = 8.0;
 const STABLE_SECONDS: f64 = 0.25;
 const CATALOG_VERTICAL_WIDTH: i32 = 960;
 const CATALOG_VERTICAL_HEIGHT: i32 = 3840;
-
-fn sketches_vertical_height() -> i32 {
-    // Keep the vertically centered next-outfit arrow inside the primary monitor while maximizing
-    // list height: 4K -> 3840px (1:4), 1440p -> 2720px, 1080p -> 2000px.
-    let mon_h = window::primary_monitor_height();
-    let max_h = (mon_h * 2 - 160).clamp(720, CATALOG_VERTICAL_HEIGHT);
-    max_h & !1
-}
 
 pub enum ScanInterrupt {
     Stop(Error),
@@ -140,11 +132,6 @@ pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterru
     ctx.session.progress.stage = Stage::AdjustingWindow;
     publish_progress(ctx);
 
-    let target_h = if ctx.request.mode == ScanMode::Sketches {
-        sketches_vertical_height()
-    } else {
-        CATALOG_VERTICAL_HEIGHT
-    };
     let target = must(
         &ctx.control,
         window::prepare(
@@ -152,7 +139,7 @@ pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterru
             &mut ctx.original_window,
             found,
             CATALOG_VERTICAL_WIDTH,
-            target_h,
+            CATALOG_VERTICAL_HEIGHT,
             FRAME_TIMEOUT,
         ),
     )?;
