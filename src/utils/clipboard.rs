@@ -8,7 +8,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
-use crate::core::{Error, arg, error, error_with};
+use crate::core::{Error, error, with_detail};
 use crate::utils::string::to_wide;
 
 pub fn write_text(owner: HWND, utf8: &str) -> Result<(), Error> {
@@ -16,12 +16,15 @@ pub fn write_text(owner: HWND, utf8: &str) -> Result<(), Error> {
     let bytes = wide.len() * size_of::<u16>();
 
     let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
-        .map_err(|_| error("error.clipboard.allocate_failed"))?;
+        .map_err(|_| with_detail(error("error.clipboard.busy"), "GlobalAlloc failed"))?;
 
     let dest = unsafe { GlobalLock(memory) };
     if dest.is_null() {
         let _ = unsafe { GlobalFree(Some(memory)) };
-        return Err(error("error.clipboard.lock_failed"));
+        return Err(with_detail(
+            error("error.clipboard.busy"),
+            "GlobalLock failed",
+        ));
     }
 
     unsafe {
@@ -41,9 +44,9 @@ pub fn write_text(owner: HWND, utf8: &str) -> Result<(), Error> {
 
     if !ok {
         let _ = unsafe { GlobalFree(Some(memory)) };
-        return Err(error_with(
-            "error.clipboard.write_failed",
-            vec![arg(last_error)],
+        return Err(with_detail(
+            error("error.clipboard.busy"),
+            format!("SetClipboardData: {last_error}"),
         ));
     }
     Ok(())

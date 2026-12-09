@@ -70,7 +70,7 @@ fn run_application(state: &AppState, arguments: &[u16], show_command: i32) -> i3
         Err(err) => {
             let hwnd = state.main_window.borrow().hwnd;
             let text = to_wide(&i18n::tr_error(state, &err));
-            let title = to_wide(&i18n::tr(state, "error.app.startup_title"));
+            let title = to_wide(&i18n::tr(state, "app.name"));
             unsafe {
                 MessageBoxW(
                     if hwnd.0.is_null() { None } else { Some(hwnd) },
@@ -113,7 +113,7 @@ fn main() -> ExitCode {
     if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_err() {
         let text = to_wide(&i18n::text_error(
             i18n::system_language(),
-            &error("error.app.com_initialize"),
+            &with_detail(error("error.unexpected"), "RoInitialize failed"),
         ));
         unsafe {
             MessageBoxW(
@@ -150,9 +150,9 @@ fn main() -> ExitCode {
                 String::new()
             };
             let err = if detail.is_empty() {
-                error("error.app.exception")
+                error("error.unexpected")
             } else {
-                with_detail(error("error.app.exception"), detail)
+                with_detail(error("error.unexpected"), detail)
             };
             let text = to_wide(&i18n::text_error(language, &err));
             unsafe {

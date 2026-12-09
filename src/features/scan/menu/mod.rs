@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::POINT;
 
-use crate::core::{Error, Message, arg, error, error_with, message, message_with, text_key};
+use crate::core::{Error, error, error_with, text_key, with_detail};
 use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::menu::constants::{
     CHILD_HALF_SIZE, CHILD_ROW_STEP, LAYOUT_ANCHOR_TOLERANCE, MENU_RECT, OUTER_SCROLL_POINT,
@@ -91,7 +91,7 @@ pub struct MenuState {
     pub frame_timeout: f64,
     pub pixels_per_notch: f64,
     pub last_frame: Option<Frame>,
-    pub stage: Message,
+    pub stage: String,
 }
 
 const PARK_POINT: [i32; 2] = [193, 60];
@@ -235,7 +235,10 @@ fn send_input(ctx: &WorkerContext, point: Point, notches: i32) -> Result<i64, Er
 fn send_wheel_steps(ctx: &WorkerContext, point: Point, notches: i32) -> Result<i64, Error> {
     if notches == 0 || !(-window::MAX_WHEEL_NOTCHES..=window::MAX_WHEEL_NOTCHES).contains(&notches)
     {
-        return Err(error("error.window.invalid_wheel_amount"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "invalid_wheel_amount",
+        ));
     }
     window::position_pointer(
         &ctx.control,
@@ -263,7 +266,10 @@ fn send_wheel_steps(ctx: &WorkerContext, point: Point, notches: i32) -> Result<i
 
 fn send_scroll(ctx: &WorkerContext, point: Point, notches: i32) -> Result<i64, Error> {
     if notches == 0 {
-        return Err(error("error.window.invalid_wheel_amount"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "invalid_wheel_amount",
+        ));
     }
     if notches < 0 {
         send_wheel_steps(ctx, point, notches)
@@ -272,11 +278,18 @@ fn send_scroll(ctx: &WorkerContext, point: Point, notches: i32) -> Result<i64, E
     }
 }
 
+fn menu_not_found(reason: &str) -> Error {
+    with_detail(
+        error_with("error.page.not_found", vec![text_key("mode.compendium")]),
+        reason,
+    )
+}
+
 fn wait_navigation<P>(
     ctx: &mut WorkerContext,
     mut after_source_time: i64,
     predicate: Option<P>,
-    timeout_key: &str,
+    timeout_reason: &str,
 ) -> Result<Frame, Error>
 where
     P: Fn(&BgrImage) -> bool,
@@ -296,25 +309,22 @@ where
         ) {
             Ok(frame) => frame,
             Err(mut err) => {
-                err.related.push(Error {
-                    message: ctx.session.menu.stage.clone(),
-                    detail: String::new(),
-                    related: Vec::new(),
-                });
+                if !ctx.session.menu.stage.is_empty() {
+                    if err.detail.is_empty() {
+                        err.detail = ctx.session.menu.stage.clone();
+                    } else {
+                        err.detail = format!("{} ({})", err.detail, ctx.session.menu.stage);
+                    }
+                }
                 return Err(err);
             }
         };
 
         let Some(frame) = frame else {
-            return Err(Error {
-                message: message(timeout_key),
-                detail: String::new(),
-                related: vec![Error {
-                    message: ctx.session.menu.stage.clone(),
-                    detail: String::new(),
-                    related: Vec::new(),
-                }],
-            });
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                format!("{timeout_reason} ({})", ctx.session.menu.stage),
+            ));
         };
 
         ctx.session.menu.last_frame = Some(frame.clone());
@@ -328,24 +338,14 @@ where
         return Ok(frame);
     }
 
-    Err(Error {
-        message: message(timeout_key),
-        detail: String::new(),
-        related: vec![Error {
-            message: ctx.session.menu.stage.clone(),
-            detail: String::new(),
-            related: Vec::new(),
-        }],
-    })
+    Err(with_detail(
+        error("error.scan.interrupted"),
+        format!("{timeout_reason} ({})", ctx.session.menu.stage),
+    ))
 }
 
 fn wait_navigation_any(ctx: &mut WorkerContext, after_source_time: i64) -> Result<Frame, Error> {
-    wait_navigation::<fn(&BgrImage) -> bool>(
-        ctx,
-        after_source_time,
-        None,
-        "error.navigation.timeout",
-    )
+    wait_navigation::<fn(&BgrImage) -> bool>(ctx, after_source_time, None, "navigation_timeout")
 }
 
 fn calibrate_wheel(ctx: &mut WorkerContext, point: Point) -> Result<f64, Error> {
@@ -387,7 +387,7 @@ fn calibrate_wheel(ctx: &mut WorkerContext, point: Point) -> Result<f64, Error> 
         }
     };
 
-    ctx.session.menu.stage = message("navigation.stage.calibrating");
+    ctx.session.menu.stage = "calibrating".to_string();
     let mut before: Vec<(&'static str, i32)> = Vec::new();
     {
         let img = &ctx.session.menu.last_frame.as_ref().unwrap().bgr;
@@ -406,7 +406,10 @@ fn calibrate_wheel(ctx: &mut WorkerContext, point: Point) -> Result<f64, Error> 
     }
 
     if before.len() < CALIBRATION_MIN_MATCHES {
-        return Err(error("error.navigation.calibration_failed"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            "navigation_calibration_failed: not enough matches",
+        ));
     }
 
     let down = send_scroll(ctx, point, CALIBRATION_NOTCHES)?;
@@ -433,7 +436,7 @@ fn calibrate_wheel(ctx: &mut WorkerContext, point: Point) -> Result<f64, Error> 
             }
             matched >= CALIBRATION_MIN_MATCHES
         }),
-        "error.navigation.calibration_failed",
+        "navigation_calibration_failed",
     )?;
 
     let after_up = positions_of(
@@ -446,7 +449,12 @@ fn calibrate_wheel(ctx: &mut WorkerContext, point: Point) -> Result<f64, Error> 
         || (down_shift - up_shift).abs() > CALIBRATION_SHIFT_TOLERANCE
         || !(MIN_WHEEL_RATE..=MAX_WHEEL_RATE).contains(&rate)
     {
-        return Err(error("error.navigation.calibration_failed"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            format!(
+                "navigation_calibration_failed: down={down_shift} up={up_shift} rate={rate:.2}"
+            ),
+        ));
     }
     Ok(rate)
 }
@@ -465,9 +473,9 @@ fn align_parent(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
         return Ok(());
     };
     let lost = || {
-        error_with(
-            "error.navigation.parent_lost",
-            vec![text_key(format!("group.{}", group.definition.id))],
+        with_detail(
+            error("error.scan.interrupted"),
+            format!("navigation_parent_lost: {}", group.definition.id),
         )
     };
     let row = root_row_of(entry.definition.id).ok_or_else(lost)?;
@@ -488,9 +496,9 @@ fn align_parent(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
         wait_navigation_any(ctx, sent)?;
     }
 
-    Err(error_with(
-        "error.navigation.child_bounds_unknown",
-        vec![text_key(format!("group.{}", group.definition.id))],
+    Err(with_detail(
+        error("error.scan.interrupted"),
+        format!("navigation_child_bounds_unknown: {}", group.definition.id),
     ))
 }
 
@@ -507,7 +515,7 @@ fn rewind_outer(ctx: &mut WorkerContext) -> Result<(), Error> {
             let img = &ctx.session.menu.last_frame.as_ref().unwrap().bgr;
             infer_root_layout(&ctx.session.menu.catalog, img, &gray_float(img))
         }
-        .ok_or_else(|| error("error.navigation.menu_not_found"))?;
+        .ok_or_else(|| menu_not_found("rewind_outer: layout missing"))?;
 
         if (after.origin - OUTER_TOP_ORIGIN).abs() <= OUTER_TOP_TOLERANCE {
             return Ok(());
@@ -518,7 +526,7 @@ fn rewind_outer(ctx: &mut WorkerContext) -> Result<(), Error> {
             return Ok(());
         }
     }
-    Err(error("error.navigation.menu_not_found"))
+    Err(menu_not_found("rewind_outer: max attempts"))
 }
 
 fn click_root_row(ctx: &mut WorkerContext, row: usize) -> Result<(), Error> {
@@ -527,14 +535,14 @@ fn click_root_row(ctx: &mut WorkerContext, row: usize) -> Result<(), Error> {
         infer_root_layout(&ctx.session.menu.catalog, img, &gray_float(img))
     };
     let Some(layout) = layout else {
-        return Err(error("error.navigation.menu_not_found"));
+        return Err(menu_not_found("click_root_row: layout missing"));
     };
     if row >= layout.points.len() {
-        return Err(error("error.navigation.menu_not_found"));
+        return Err(menu_not_found("click_root_row: row out of range"));
     }
     let point = layout.points[row];
     if point.y - ROOT_HALF_SIZE < MENU_RECT[1] || point.y + ROOT_HALF_SIZE >= MENU_RECT[3] {
-        return Err(error("error.navigation.menu_not_found"));
+        return Err(menu_not_found("click_root_row: point outside menu"));
     }
     let sent = send_input(ctx, point, 0)?;
     wait_navigation_any(ctx, sent)?;
@@ -549,17 +557,7 @@ fn seek(
     root: bool,
 ) -> Result<Match, Error> {
     let child = group.entry.is_some() && !root;
-    ctx.session.menu.stage = message_with(
-        "navigation.stage.seeking",
-        vec![
-            text_key(format!("group.{}", group.definition.id)),
-            text_key(format!(
-                "{}.{}",
-                if root { "group" } else { "category" },
-                icon.definition.id
-            )),
-        ],
-    );
+    ctx.session.menu.stage = format!("seeking {}/{}", group.definition.id, icon.definition.id);
 
     let mut retried_bounds = false;
     let mut count = 0;
@@ -571,9 +569,9 @@ fn seek(
             let flat = gray_float(img);
             let layout =
                 infer_root_layout(&ctx.session.menu.catalog, img, &flat).ok_or_else(|| {
-                    error_with(
-                        "error.navigation.bounds_unknown",
-                        vec![text_key(format!("group.{}", group.definition.id))],
+                    with_detail(
+                        error("error.scan.interrupted"),
+                        format!("navigation_bounds_unknown: {}", group.definition.id),
                     )
                 })?;
             let area = if child {
@@ -597,9 +595,9 @@ fn seek(
                 align_parent(ctx, group)?;
                 continue;
             }
-            return Err(error_with(
-                "error.navigation.bounds_unknown",
-                vec![text_key(format!("group.{}", group.definition.id))],
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                format!("navigation_bounds_unknown: {}", group.definition.id),
             ));
         };
 
@@ -658,13 +656,9 @@ fn seek(
         wait_navigation_any(ctx, sent)?;
     }
 
-    Err(error_with(
-        "error.navigation.seek_limit",
-        vec![text_key(format!(
-            "{}.{}",
-            if root { "group" } else { "category" },
-            icon.definition.id
-        ))],
+    Err(with_detail(
+        error("error.scan.interrupted"),
+        format!("navigation_seek_limit: {}", icon.definition.id),
     ))
 }
 
@@ -672,16 +666,16 @@ fn load_catalog() -> Result<Catalog, Error> {
     let make_icon = |definition: &'static IconDefinition| -> Result<Icon, Error> {
         let pixels = image::load_memory(definition.png, &format!("{}.png", definition.id))?;
         if pixels.width() as i32 != definition.size || pixels.height() as i32 != definition.size {
-            return Err(error_with(
-                "error.navigation.invalid_icon_geometry",
-                vec![arg(definition.id)],
+            return Err(with_detail(
+                error("error.app.corrupted"),
+                format!("invalid_icon_geometry: {}", definition.id),
             ));
         }
         let signal = icon_signal(&pixels);
         if signal.l2_norm() == 0.0 {
-            return Err(error_with(
-                "error.navigation.empty_icon",
-                vec![arg(definition.id)],
+            return Err(with_detail(
+                error("error.app.corrupted"),
+                format!("empty_icon: {}", definition.id),
             ));
         }
         Ok(Icon { definition, signal })
@@ -714,9 +708,9 @@ pub fn prepare(ctx: &mut WorkerContext, frame_timeout: f64) -> Result<(), ScanIn
 }
 
 pub fn begin(ctx: &mut WorkerContext) -> Result<(), Error> {
-    ctx.session.menu.stage = message("navigation.stage.initializing");
+    ctx.session.menu.stage = "initializing".to_string();
     park(ctx)?;
-    ctx.session.menu.stage = message("navigation.stage.waiting_initial");
+    ctx.session.menu.stage = "waiting_initial".to_string();
     wait_navigation_any(ctx, capture::source_time())?;
 
     let hair_row = root_row_of("hair");
@@ -733,24 +727,26 @@ pub fn begin(ctx: &mut WorkerContext) -> Result<(), Error> {
 
     let mut layout = inspect(ctx);
     if !usable(layout) {
-        ctx.session.menu.stage = message("navigation.stage.resetting");
+        ctx.session.menu.stage = "resetting".to_string();
         rewind_outer(ctx)?;
         layout = inspect(ctx);
         if !usable(layout) {
-            return Err(error("error.navigation.menu_not_found"));
+            return Err(menu_not_found("begin: menu unusable after reset"));
         }
     }
 
     let layout = layout.unwrap();
     let hair_row = hair_row.unwrap();
     if layout.highlighted == hair_row as i32 {
-        ctx.session.menu.stage = message("navigation.stage.resetting");
+        ctx.session.menu.stage = "resetting".to_string();
         let dresses_row =
-            root_row_of("dresses").ok_or_else(|| error("error.navigation.menu_not_found"))?;
+            root_row_of("dresses").ok_or_else(|| menu_not_found("begin: dresses row missing"))?;
         click_root_row(ctx, dresses_row)?;
         let after = inspect(ctx);
         if after.is_none_or(|a| a.highlighted == hair_row as i32) {
-            return Err(error("error.navigation.menu_not_found"));
+            return Err(menu_not_found(
+                "begin: dresses click did not move selection",
+            ));
         }
     }
     Ok(())
@@ -762,10 +758,7 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
     };
 
     let matched = seek(ctx, group, entry, 1, true)?;
-    ctx.session.menu.stage = message_with(
-        "navigation.stage.opening",
-        vec![text_key(format!("group.{}", group.definition.id))],
-    );
+    ctx.session.menu.stage = format!("opening {}", group.definition.id);
     let sent = send_input(ctx, matched.point, 0)?;
 
     let catalog = ctx.session.menu.catalog.clone();
@@ -773,7 +766,7 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
         ctx,
         sent,
         Some(|img: &BgrImage| selected(&catalog, group, entry, img, true)),
-        "error.navigation.timeout",
+        "navigation_timeout",
     )?;
 
     let mut count = 0;
@@ -783,9 +776,9 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
             infer_root_layout(&ctx.session.menu.catalog, img, &gray_float(img))
         }
         .ok_or_else(|| {
-            error_with(
-                "error.navigation.parent_lost",
-                vec![text_key(format!("group.{}", group.definition.id))],
+            with_detail(
+                error("error.scan.interrupted"),
+                format!("navigation_parent_lost: {}", group.definition.id),
             )
         })?;
 
@@ -793,23 +786,26 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
             break layout;
         }
         if count == MAX_MENU_SCROLLS {
-            return Err(error("error.navigation.reveal_limit"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                "navigation_reveal_limit",
+            ));
         }
         let row = root_row_of(entry.definition.id).ok_or_else(|| {
-            error_with(
-                "error.navigation.parent_lost",
-                vec![text_key(format!("group.{}", group.definition.id))],
+            with_detail(
+                error("error.scan.interrupted"),
+                format!("navigation_parent_lost: {}", group.definition.id),
             )
         })?;
         let distance = layout.points[row].y - group.definition.expanded_parent_y;
         if distance <= 0 {
-            return Err(error("error.navigation.child_bounds_unknown"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                "navigation_child_bounds_unknown",
+            ));
         }
 
-        ctx.session.menu.stage = message_with(
-            "navigation.stage.revealing",
-            vec![text_key(format!("group.{}", group.definition.id))],
-        );
+        ctx.session.menu.stage = format!("revealing {}", group.definition.id);
         let point = Point::new(OUTER_SCROLL_POINT[0], OUTER_SCROLL_POINT[1]);
         if ensure_wheel_rate(ctx, point)? {
             continue;
@@ -821,8 +817,12 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
         wait_navigation_any(ctx, boundary)?;
     };
 
-    let area = bounds(group, &final_layout)
-        .ok_or_else(|| error("error.navigation.child_bounds_unknown"))?;
+    let area = bounds(group, &final_layout).ok_or_else(|| {
+        with_detail(
+            error("error.scan.interrupted"),
+            "navigation_child_bounds_unknown",
+        )
+    })?;
     let has_child = {
         let img = &ctx.session.menu.last_frame.as_ref().unwrap().bgr;
         group
@@ -831,7 +831,10 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
             .any(|icon| locate(img, icon, &area, true).is_some())
     };
     if !has_child {
-        return Err(error("error.navigation.no_child_icons"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            "navigation_no_child_icons",
+        ));
     }
 
     seek(ctx, group, &group.categories[0], -1, false)?;
@@ -840,13 +843,7 @@ pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
 
 pub fn visit(ctx: &mut WorkerContext, group: &Group, icon: &Icon) -> Result<(), Error> {
     let matched = seek(ctx, group, icon, 1, false)?;
-    ctx.session.menu.stage = message_with(
-        "navigation.stage.selecting",
-        vec![
-            text_key(format!("group.{}", group.definition.id)),
-            text_key(format!("category.{}", icon.definition.id)),
-        ],
-    );
+    ctx.session.menu.stage = format!("selecting {}/{}", group.definition.id, icon.definition.id);
 
     let catalog = ctx.session.menu.catalog.clone();
     let already_selected = selected(
@@ -862,7 +859,7 @@ pub fn visit(ctx: &mut WorkerContext, group: &Group, icon: &Icon) -> Result<(), 
             ctx,
             sent,
             Some(|img: &BgrImage| selected(&catalog, group, icon, img, false)),
-            "error.navigation.timeout",
+            "navigation_timeout",
         )?;
     }
 
@@ -873,7 +870,10 @@ pub fn visit(ctx: &mut WorkerContext, group: &Group, icon: &Icon) -> Result<(), 
         &ctx.session.menu.last_frame.as_ref().unwrap().bgr,
         false,
     ) {
-        return Err(error("error.navigation.target_lost_after_selection"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            format!("target_lost_after_selection: {}", icon.definition.id),
+        ));
     }
     Ok(())
 }

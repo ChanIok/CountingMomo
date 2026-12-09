@@ -2,7 +2,7 @@ use std::fs;
 
 use serde::Serialize;
 
-use crate::core::{Error, Message, arg, error, error_with, with_detail};
+use crate::core::{Error, error, with_detail};
 use crate::features::scan::catalog::UiTransform;
 use crate::features::scan::state::WorkerContext;
 use crate::features::scan::types::{CategorySummary, Outcome, Phase, Progress, ScanMode};
@@ -30,7 +30,7 @@ struct Report<'a> {
     created_at: &'a str,
     status: Phase,
     progress: &'a Progress,
-    navigation_stage: &'a Message,
+    navigation_stage: &'a str,
     message: &'a Error,
     warning: &'a Error,
     elapsed_seconds: f64,
@@ -54,11 +54,8 @@ pub fn save(ctx: &WorkerContext, outcome: &mut Outcome) -> Result<(), Error> {
     let directory = ctx.request.diagnostic_root.join(&created_at);
     if let Err(err) = fs::create_dir_all(&directory) {
         return Err(with_detail(
-            error_with(
-                "error.scan.create_directory",
-                vec![arg(path_utf8(&directory))],
-            ),
-            err.to_string(),
+            error("error.storage.write_failed"),
+            format!("create_dir_all {}: {err}", path_utf8(&directory)),
         ));
     }
     outcome.diagnostic = directory.clone();
@@ -138,7 +135,12 @@ pub fn save(ctx: &WorkerContext, outcome: &mut Outcome) -> Result<(), Error> {
     };
 
     let saved = serde_json::to_string_pretty(&report)
-        .map_err(|err| with_detail(error("error.diagnostics.save_failed"), err.to_string()))
+        .map_err(|err| {
+            with_detail(
+                error("error.storage.write_failed"),
+                format!("serialize report: {err}"),
+            )
+        })
         .and_then(|json| file::write(&directory.join("report.json"), &json));
 
     if let Err(mut save_err) = saved {

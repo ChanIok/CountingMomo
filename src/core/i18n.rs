@@ -37,7 +37,6 @@ pub fn lookup(language: Language, key: &str) -> &str {
     }
 }
 
-#[cfg(test)]
 pub fn has_key(key: &str) -> bool {
     generated::TEXTS
         .binary_search_by_key(&key, |entry| entry.key)
@@ -104,6 +103,10 @@ pub fn text_message(language: Language, msg: &Message) -> String {
     result
 }
 
+pub fn text_user_error(language: Language, err: &Error) -> String {
+    text_message(language, &err.message)
+}
+
 pub fn text_error(language: Language, err: &Error) -> String {
     let mut result = text_message(language, &err.message);
     if !err.detail.is_empty() {
@@ -130,6 +133,10 @@ pub fn tr_with(state: &AppState, key: &str, args: Vec<MessageArgument>) -> Strin
     text_message(current(state), &message_with(key, args))
 }
 
+pub fn tr_user_error(state: &AppState, err: &Error) -> String {
+    text_user_error(current(state), err)
+}
+
 pub fn tr_error(state: &AppState, err: &Error) -> String {
     text_error(current(state), err)
 }
@@ -141,25 +148,22 @@ mod tests {
 
     #[test]
     fn placeholder_substitution_works() {
-        let msg = message_with("scan.progress", vec![arg(3), arg(28), arg(42)]);
-        assert_eq!(
-            text_message(Language::ZhCn, &msg),
-            "已完成 3 / 28 类 · 当前 42 件"
-        );
-        assert_eq!(
-            text_message(Language::EnUs, &msg),
-            "3/28 categories · 42 items in this category"
-        );
+        let msg = message_with("scan.overlay_progress", vec![arg(3), arg(28)]);
+        assert_eq!(text_message(Language::ZhCn, &msg), "3 / 28 类");
+        assert_eq!(text_message(Language::EnUs, &msg), "3/28 categories");
     }
 
     #[test]
     fn nested_text_key_argument_resolves() {
-        let msg = message_with(
-            "navigation.stage.opening",
-            vec![text_key("group.accessories")],
+        let msg = message_with("error.page.not_found", vec![text_key("mode.sketches")]);
+        assert_eq!(
+            text_message(Language::ZhCn, &msg),
+            "未识别到「设计图」页面，请在游戏中打开该页面后重试。"
         );
-        assert_eq!(text_message(Language::ZhCn, &msg), "展开 饰品");
-        assert_eq!(text_message(Language::EnUs, &msg), "Opening Accessories");
+        assert_eq!(
+            text_message(Language::EnUs, &msg),
+            "\"Sketches\" screen not detected. Open it in the game and try again."
+        );
     }
 
     #[test]
@@ -180,7 +184,6 @@ mod tests {
                         "text_key(\"",
                         "tr(state, \"",
                         "tr_with(state, \"",
-                        "win_op_error(\"",
                     ];
                     for prefix in prefixes {
                         let mut rest = source.as_str();

@@ -108,7 +108,10 @@ fn settled_frame_after(
         ctx.session.last_frame = Some(frame.bgr.clone());
         return Ok(frame);
     }
-    Err(error("error.scan.sample_timeout"))
+    Err(crate::core::with_detail(
+        error("error.scan.interrupted"),
+        "rejuvenate sample_timeout",
+    ))
 }
 
 fn capture_fresh_frame(ctx: &mut WorkerContext, delay_ms: u64) -> Result<Option<Frame>, Error> {
@@ -272,7 +275,10 @@ fn reset_to_suits(
         Some(&frame.bgr),
         Some("anomaly_reset_to_suits"),
     );
-    Err(error("error.scan.rejuvenate_not_found"))
+    Err(crate::core::error_with(
+        "error.page.not_found",
+        vec![crate::core::text_key("mode.rejuvenate")],
+    ))
 }
 
 struct ObservedCard {
@@ -1421,8 +1427,15 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     publish_progress(ctx);
 
     let first = wait_frame(ctx, 0, 8.0, false);
-    let initial = runtime::must(&ctrl, first)?
-        .ok_or_else(|| runtime::fail(&ctrl, error("error.scan.sample_timeout")))?;
+    let initial = runtime::must(&ctrl, first)?.ok_or_else(|| {
+        runtime::fail(
+            &ctrl,
+            crate::core::with_detail(
+                error("error.scan.interrupted"),
+                "rejuvenate initial timeout",
+            ),
+        )
+    })?;
 
     let mut prev_cat_bgr = runtime::must(&ctrl, reset_to_suits(ctx, &ui, initial))?.bgr;
 
@@ -1523,7 +1536,10 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
         if cat_idx == 0 && entries.is_empty() {
             return Err(runtime::fail(
                 &ctrl,
-                error("error.scan.rejuvenate_not_found"),
+                crate::core::error_with(
+                    "error.page.not_found",
+                    vec![crate::core::text_key("mode.rejuvenate")],
+                ),
             ));
         }
 

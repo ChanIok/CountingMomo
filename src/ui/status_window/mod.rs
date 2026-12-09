@@ -28,7 +28,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg, error, with_detail};
-use crate::features::scan::{Phase, ScanMode, Stage};
+use crate::features::result::ExportData;
+use crate::features::scan::{Outcome, Phase, ScanMode, Stage};
 use crate::features::{result, scan};
 use crate::ui::backdrop;
 use crate::ui::button::{self, Action};
@@ -38,23 +39,58 @@ use crate::ui::theme;
 use crate::utils::string::to_wide;
 
 const CLASS_NAME: PCWSTR = w!("CountingMomoStatusWindow");
+const CARD_WIDTH: i32 = 336;
+const ACTIVE_HEIGHT: i32 = 112;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CategoryProgress {
+    completed: i32,
+    total: i32,
+}
+
+impl CategoryProgress {
+    fn new(completed: i32, total: i32) -> Option<Self> {
+        if total <= 0 {
+            return None;
+        }
+        Some(Self {
+            completed: completed.clamp(0, total),
+            total,
+        })
+    }
+
+    fn fraction(self) -> f32 {
+        self.completed as f32 / self.total as f32
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct View {
+    phase: Phase,
+    title: String,
+    detail: String,
+    hint: String,
+    progress: Option<CategoryProgress>,
+    warning: bool,
+    copied: bool,
+}
+
+impl View {
+    fn active(&self) -> bool {
+        matches!(self.phase, Phase::Running | Phase::Stopping)
+    }
+}
 
 pub struct State {
     pub hwnd: HWND,
     pub dpi: u32,
-    pub material: bool,
     pub visible: bool,
     pub graphics_failed: bool,
     pub redraw: bool,
     pub repaint_buttons: bool,
-    pub active: bool,
-    pub success: bool,
-    pub copied: bool,
-    pub failed: bool,
     pub mode: ScanMode,
-    pub title: String,
-    pub detail: String,
-    pub hint: String,
+    pub last_status: Phase,
+    view: View,
     pub composition: composition::Host,
     pub indicator: composition::Layer,
     pub buttons: button::State,
@@ -66,19 +102,13 @@ impl Default for State {
         Self {
             hwnd: HWND::default(),
             dpi: 96,
-            material: false,
             visible: false,
             graphics_failed: false,
             redraw: true,
             repaint_buttons: true,
-            active: false,
-            success: false,
-            copied: false,
-            failed: false,
             mode: ScanMode::Compendium,
-            title: String::new(),
-            detail: String::new(),
-            hint: String::new(),
+            last_status: Phase::Ready,
+            view: View::default(),
             composition: composition::Host::default(),
             indicator: composition::Layer::default(),
             buttons: button::State::default(),
@@ -87,7 +117,7 @@ impl Default for State {
     }
 }
 
-fn position(anchor: HWND, dpi: u32, top_right: bool) -> Option<RECT> {
+fn position(anchor: HWND, dpi: u32, height: i32) -> Option<RECT> {
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -96,19 +126,16 @@ fn position(anchor: HWND, dpi: u32, top_right: bool) -> Option<RECT> {
     if !unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
         return None;
     }
-    let width = unsafe { MulDiv(380, dpi as i32, 96) };
-    let height = unsafe { MulDiv(140, dpi as i32, 96) };
+    let width = unsafe { MulDiv(CARD_WIDTH, dpi as i32, 96) };
+    let height = unsafe { MulDiv(height, dpi as i32, 96) };
     let margin = unsafe { MulDiv(16, dpi as i32, 96) };
-    let top = if top_right {
-        monitor.rcWork.top + margin
-    } else {
-        monitor.rcWork.bottom - height - margin
-    };
+    let right = monitor.rcWork.right - margin;
+    let bottom = monitor.rcWork.bottom - margin;
     Some(RECT {
-        left: monitor.rcWork.right - width - margin,
-        top,
-        right: monitor.rcWork.right - margin,
-        bottom: top + height,
+        left: right - width,
+        top: bottom - height,
+        right,
+        bottom,
     })
 }
 
@@ -156,10 +183,8 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         WM_CREATE => {
             let dpi = unsafe { GetDpiForWindow(hwnd) };
             let colors = theme::resolve(state);
-            let material = backdrop::apply(hwnd, &colors, true);
-            let mut sw = state.status_window.borrow_mut();
-            sw.dpi = dpi;
-            sw.material = material;
+            backdrop::apply(hwnd, &colors, true);
+            state.status_window.borrow_mut().dpi = dpi;
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -342,9 +367,9 @@ unsafe extern "system" fn window_proc(
                 }
                 if let Ok(mut mw) = state.main_window.try_borrow_mut() {
                     mw.notice = if detail.is_empty() {
-                        error("error.ui.exception")
+                        error("error.unexpected")
                     } else {
-                        with_detail(error("error.ui.exception"), detail)
+                        with_detail(error("error.unexpected"), detail)
                     };
                     mw.notice_until = Some(Instant::now() + Duration::from_secs(10));
                 }
@@ -355,8 +380,8 @@ unsafe extern "system" fn window_proc(
 }
 
 pub fn create(state: &AppState) -> Result<(), Error> {
-    let instance =
-        unsafe { GetModuleHandleW(None) }.map_err(|_| error("error.ui.register_status"))?;
+    let instance = unsafe { GetModuleHandleW(None) }
+        .map_err(|_| with_detail(error("error.unexpected"), "GetModuleHandleW(status)"))?;
 
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -367,7 +392,10 @@ pub fn create(state: &AppState) -> Result<(), Error> {
         ..Default::default()
     };
     if unsafe { RegisterClassExW(&wc) } == 0 {
-        return Err(error("error.ui.register_status"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "RegisterClassExW(status)",
+        ));
     }
 
     let title = to_wide(&i18n::tr(state, "app.status_title"));
@@ -379,15 +407,15 @@ pub fn create(state: &AppState) -> Result<(), Error> {
             WS_POPUP,
             0,
             0,
-            380,
-            140,
+            CARD_WIDTH,
+            ACTIVE_HEIGHT,
             None,
             None,
             Some(instance.into()),
             Some(state as *const AppState as *const c_void),
         )
     }
-    .map_err(|_| error("error.ui.create_status"))?;
+    .map_err(|_| with_detail(error("error.unexpected"), "CreateWindowExW(status)"))?;
 
     Ok(())
 }
@@ -458,6 +486,65 @@ fn stage_text(state: &AppState, stage: Stage) -> String {
     i18n::tr(state, key)
 }
 
+fn failure_reason(state: &AppState, err: &Error) -> String {
+    let short_key = match err.message.key.as_str() {
+        "error.catalog.exe_too_old" => "scan.overlay_error.exe_too_old",
+        "error.catalog.unavailable" => "scan.overlay_error.catalog_unavailable",
+        "error.game.not_running" => "scan.overlay_error.game_not_running",
+        "error.network.update_failed" => "scan.overlay_error.network_update_failed",
+        "error.page.not_found" => "scan.overlay_error.page_not_found",
+        "error.scan.interrupted" => "scan.overlay_error.interrupted",
+        "error.storage.write_failed" => "scan.overlay_error.storage_write_failed",
+        "error.unexpected" => "scan.overlay_error.unexpected",
+        "error.window.control_failed" => "scan.overlay_error.window_control_failed",
+        "error.window.obscured" => "scan.overlay_error.window_obscured",
+        "error.window.restore_failed" => "scan.overlay_error.window_restore_failed",
+        _ => return i18n::tr_user_error(state, err),
+    };
+    i18n::tr_with(state, short_key, err.message.args.clone())
+}
+
+fn completion_detail(state: &AppState, outcome: &Outcome) -> String {
+    let warning = &outcome.warning;
+    if !warning.is_empty() {
+        return if warning
+            .message
+            .key
+            .starts_with("error.scan.sanity_warning_")
+        {
+            i18n::tr(state, "scan.warning_overlay")
+        } else {
+            failure_reason(state, warning)
+        };
+    }
+
+    match &outcome.export {
+        ExportData::Compendium(_) => {
+            let (owned, total) = outcome
+                .summaries
+                .iter()
+                .fold((0, 0), |(owned, total), row| {
+                    (owned + row.owned, total + row.count)
+                });
+            i18n::tr_with(
+                state,
+                "scan.overlay_result.compendium",
+                vec![arg(owned), arg(total)],
+            )
+        }
+        ExportData::Sketches(sketches) => i18n::tr_with(
+            state,
+            "scan.overlay_result.sketches",
+            vec![arg(sketches.len())],
+        ),
+        ExportData::Levels(clothes) => i18n::tr_with(
+            state,
+            "scan.overlay_result.rejuvenate",
+            vec![arg(clothes.len())],
+        ),
+    }
+}
+
 pub fn refresh(state: &AppState, finished: bool) {
     let (hwnd, dpi, was_visible, expires) = {
         let mut sw = state.status_window.borrow_mut();
@@ -485,116 +572,100 @@ pub fn refresh(state: &AppState, finished: bool) {
     } else {
         hwnd
     };
-    let top_right = active && state.scan.borrow().request.mode == ScanMode::Sketches;
-    let Some(rect) = position(anchor, dpi, top_right) else {
-        hide(state);
-        return;
-    };
-
-    let toast_mode = if active {
-        state.scan.borrow().request.mode
-    } else {
-        state.status_window.borrow().mode
-    };
-    let (phase, progress, hotkey_registered, stop_key) = {
-        let s = state.scan.borrow();
-        let phase = if active {
-            s.phase
+    let (toast_mode, last_status) = {
+        let sw = state.status_window.borrow();
+        let mode = if active {
+            state.scan.borrow().request.mode
         } else {
-            s.sessions[toast_mode.index()].phase
+            sw.mode
         };
+        (mode, sw.last_status)
+    };
+    let (phase, progress, hotkey_registered, stop_key, session_error) = {
+        let s = state.scan.borrow();
+        let phase = if active { s.phase } else { last_status };
         (
             phase,
             s.progress.clone(),
             s.hotkey_registered,
             s.request.stop_key,
+            s.sessions[toast_mode.index()].message.clone(),
         )
     };
-    let success = !active && phase == Phase::Completed;
-    let has_warning = success
-        && state
+    let copied = state.main_window.borrow().copied_mode == Some(toast_mode);
+
+    let collecting = phase == Phase::Running
+        && progress.stage == Stage::Collecting
+        && !progress.category.is_empty();
+    let title = match phase {
+        Phase::Stopping => i18n::tr(state, "scan.stage.finishing"),
+        Phase::Running if collecting => i18n::tr(state, &format!("category.{}", progress.category)),
+        Phase::Running => stage_text(state, progress.stage),
+        Phase::Completed => i18n::tr(state, "scan.completed"),
+        Phase::Stopped => i18n::tr(state, "scan.stopped"),
+        _ => i18n::tr(state, "scan.failed"),
+    };
+
+    let (detail, warning) = match phase {
+        Phase::Running if collecting => (
+            i18n::tr_with(
+                state,
+                "scan.overlay_category_count",
+                vec![arg(progress.category_count)],
+            ),
+            false,
+        ),
+        Phase::Completed => state
             .result
             .borrow()
             .get(toast_mode)
-            .is_some_and(|last| !last.warning.is_empty());
-    let is_failed = phase == Phase::Failed || has_warning;
-    let copied = state.main_window.borrow().copied_mode == Some(toast_mode);
-
-    let mut title = if active {
-        if phase == Phase::Stopping {
-            i18n::tr(state, "scan.stopping_cleanup")
-        } else {
-            i18n::tr(state, "scan.running")
-        }
-    } else if has_warning {
-        i18n::tr(state, "scan.completed_warning")
-    } else if success {
-        i18n::tr(state, "scan.completed")
-    } else if phase == Phase::Stopped {
-        i18n::tr(state, "scan.stopped")
-    } else {
-        i18n::tr(state, "scan.failed")
-    };
-    if active && !progress.category.is_empty() {
-        title.push_str(" · ");
-        title.push_str(&i18n::tr(state, &format!("category.{}", progress.category)));
-    }
-
-    let detail = if active {
-        if progress.category.is_empty() {
-            stage_text(state, progress.stage)
-        } else {
-            i18n::tr_with(
-                state,
-                "scan.progress",
-                vec![
-                    arg(progress.completed_categories),
-                    arg(progress.planned_categories),
-                    arg(progress.category_count),
-                ],
-            )
-        }
-    } else if has_warning {
-        i18n::tr(state, "scan.warning_toast_detail")
-    } else if success {
-        if let Some(last) = state.result.borrow().get(toast_mode) {
-            i18n::tr_with(state, "scan.results_ready", vec![arg(last.summaries.len())])
-        } else {
-            i18n::tr(state, "scan.open_for_details")
-        }
-    } else if phase == Phase::Stopped {
-        i18n::tr(state, "scan.stopped_detail")
-    } else {
-        i18n::tr(state, "scan.open_for_details")
+            .map(|outcome| {
+                (
+                    completion_detail(state, outcome),
+                    !outcome.warning.is_empty(),
+                )
+            })
+            .unwrap_or_default(),
+        Phase::Stopped => (i18n::tr(state, "scan.stopped_detail"), false),
+        Phase::Failed => (failure_reason(state, &session_error), false),
+        _ => (String::new(), false),
     };
 
-    let hint = if hotkey_registered {
+    let hint = if phase != Phase::Running {
+        String::new()
+    } else if hotkey_registered {
         i18n::tr_with(
             state,
-            "scan.foreground_hint",
+            "scan.overlay_stop",
             vec![arg(format!("F{stop_key}"))],
         )
     } else {
-        i18n::tr(state, "scan.keep_foreground")
+        i18n::tr(state, "scan.overlay_switch_stop")
+    };
+
+    let view = View {
+        phase,
+        title,
+        detail,
+        hint,
+        progress: if phase == Phase::Running {
+            CategoryProgress::new(progress.completed_categories, progress.planned_categories)
+        } else {
+            None
+        },
+        warning,
+        copied,
+    };
+    let height = painter::card_height(state, &view);
+    let Some(rect) = position(anchor, dpi, height) else {
+        hide(state);
+        return;
     };
 
     {
         let mut sw = state.status_window.borrow_mut();
-        if sw.title != title
-            || sw.detail != detail
-            || sw.active != active
-            || sw.success != success
-            || sw.copied != copied
-            || sw.failed != is_failed
-            || sw.hint != hint
-        {
-            sw.title = title;
-            sw.detail = detail;
-            sw.active = active;
-            sw.success = success;
-            sw.copied = copied;
-            sw.failed = is_failed;
-            sw.hint = hint;
+        if sw.view != view {
+            sw.view = view;
             sw.redraw = true;
         }
     }
@@ -630,5 +701,73 @@ pub fn refresh(state: &AppState, finished: bool) {
     };
     if should_invalidate {
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{error_with, text_key};
+    use crate::features::scan::types::CategorySummary;
+
+    #[test]
+    fn progress_requires_known_total_and_starts_at_zero() {
+        assert_eq!(CategoryProgress::new(0, 0), None);
+        assert_eq!(CategoryProgress::new(0, 28).unwrap().fraction(), 0.0);
+        assert_eq!(CategoryProgress::new(8, 28).unwrap().fraction(), 8.0 / 28.0);
+        assert_eq!(CategoryProgress::new(30, 28).unwrap().fraction(), 1.0);
+    }
+
+    #[test]
+    fn completion_describes_the_result_and_gives_warnings_priority() {
+        let state = AppState::default();
+        i18n::set_language(&state, i18n::Language::ZhCn);
+        let mut outcome = Outcome {
+            status: Phase::Completed,
+            summaries: vec![
+                CategorySummary {
+                    count: 4,
+                    owned: 2,
+                    ..Default::default()
+                },
+                CategorySummary {
+                    count: 3,
+                    owned: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(completion_detail(&state, &outcome), "已拥有 3 / 7 项");
+
+        outcome.export = ExportData::Sketches(vec![10, 20]);
+        assert_eq!(completion_detail(&state, &outcome), "识别到 2 张设计图");
+
+        outcome.export = ExportData::Levels([("10".into(), 0), ("20".into(), 11)].into());
+        assert_eq!(
+            completion_detail(&state, &outcome),
+            "已记录 2 件服装的焕新等级"
+        );
+
+        outcome.warning = error("error.scan.sanity_warning_generic");
+        assert_eq!(
+            completion_detail(&state, &outcome),
+            "有未确认项，结果可能不完整"
+        );
+        outcome.warning = error("error.window.restore_failed");
+        assert_eq!(completion_detail(&state, &outcome), "未能恢复游戏窗口");
+    }
+
+    #[test]
+    fn page_not_found_uses_short_reason_only_in_the_overlay() {
+        let state = AppState::default();
+        i18n::set_language(&state, i18n::Language::ZhCn);
+        let err = error_with("error.page.not_found", vec![text_key("mode.sketches")]);
+
+        assert_eq!(failure_reason(&state, &err), "未识别到「设计图」页面");
+        assert_eq!(
+            i18n::tr_user_error(&state, &err),
+            "未识别到「设计图」页面，请在游戏中打开该页面后重试。"
+        );
     }
 }

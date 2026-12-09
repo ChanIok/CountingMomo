@@ -94,19 +94,22 @@ pub struct ComparisonState {
 }
 
 fn gpu_error(err: WinError) -> Error {
-    with_detail(error("error.capture.gpu_failed"), err.message())
+    with_detail(error("error.unexpected"), format!("gpu: {}", err.message()))
 }
 
 pub fn initialize(capture: &mut CaptureState) -> Result<(), Error> {
     let device = capture
         .device
         .as_ref()
-        .ok_or_else(|| error("error.capture.not_started"))?;
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?;
 
     let support =
         unsafe { device.CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM) }.map_err(gpu_error)?;
     if (support & D3D11_FORMAT_SUPPORT_SHADER_LOAD.0 as u32) == 0 {
-        return Err(error("error.capture.shader_input_unsupported"));
+        return Err(with_detail(
+            error("error.system.unsupported"),
+            "shader_input_unsupported",
+        ));
     }
 
     let mut bytecode: Option<ID3DBlob> = None;
@@ -127,7 +130,7 @@ pub fn initialize(capture: &mut CaptureState) -> Result<(), Error> {
         )
     };
     if compiled.is_err() {
-        let mut failure = error("error.capture.shader_compile_failed");
+        let mut failure = with_detail(error("error.unexpected"), "shader_compile_failed");
         if let Some(blob) = errors {
             let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
             let len = unsafe { blob.GetBufferSize() };
@@ -138,7 +141,8 @@ pub fn initialize(capture: &mut CaptureState) -> Result<(), Error> {
         }
         return Err(failure);
     }
-    let bytecode = bytecode.ok_or_else(|| error("error.capture.shader_compile_failed"))?;
+    let bytecode =
+        bytecode.ok_or_else(|| with_detail(error("error.unexpected"), "shader_compile_failed"))?;
 
     let shader_slice = unsafe {
         std::slice::from_raw_parts(
@@ -246,12 +250,12 @@ where
     let context = capture
         .context
         .as_ref()
-        .ok_or_else(|| error("error.capture.not_started"))?;
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?;
     let completed_query = capture
         .comparison
         .completed
         .as_ref()
-        .ok_or_else(|| error("error.capture.not_started"))?;
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?;
 
     let mut interrupted: Option<Error> = None;
     let mut timed_out = false;
@@ -315,7 +319,10 @@ where
         || desc.ArraySize != 1
         || desc.SampleDesc.Count != 1
     {
-        return Err(error("error.capture.shader_input_unsupported"));
+        return Err(with_detail(
+            error("error.system.unsupported"),
+            "shader_input_unsupported",
+        ));
     }
 
     let mut different = !capture.comparison.reference_valid;

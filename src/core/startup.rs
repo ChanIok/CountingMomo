@@ -32,7 +32,7 @@ fn is_elevated() -> Result<bool, Error> {
     let mut token = HANDLE::default();
     if let Err(err) = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } {
         return Err(with_detail(
-            error("error.startup.check_privileges"),
+            error("error.unexpected"),
             format!("OpenProcessToken: {}", err.code().0 as u32),
         ));
     }
@@ -52,7 +52,7 @@ fn is_elevated() -> Result<bool, Error> {
 
     if let Err(err) = queried {
         return Err(with_detail(
-            error("error.startup.check_privileges"),
+            error("error.unexpected"),
             format!("GetTokenInformation: {}", err.code().0 as u32),
         ));
     }
@@ -65,7 +65,7 @@ pub fn prepare(state: &AppState, arguments: &[u16], show_command: i32) -> Result
         Ok(handle) => handle,
         Err(err) => {
             return Err(with_detail(
-                error("error.startup.single_instance"),
+                error("error.unexpected"),
                 format!("CreateMutexExW: {}", err.code().0 as u32),
             ));
         }
@@ -113,8 +113,8 @@ pub fn prepare(state: &AppState, arguments: &[u16], show_command: i32) -> Result
         let code = unsafe { GetLastError() };
         if code != ERROR_CANCELLED {
             return Err(with_detail(
-                error("error.startup.elevate"),
-                format!("ShellExecuteExW: {}", code.0),
+                error("error.unexpected"),
+                format!("ShellExecuteExW(runas): {}", code.0),
             ));
         }
     }

@@ -8,13 +8,22 @@ use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, SYSTEM
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::core::{Error, arg, error, error_with, with_detail};
+use crate::core::{Error, error, with_detail};
 use crate::utils::string::path_utf8;
 
 pub fn read(path: &Path) -> Result<String, Error> {
-    let bytes = fs::read(path)
-        .map_err(|_| error_with("error.file.open_failed", vec![arg(path_utf8(path))]))?;
-    String::from_utf8(bytes).map_err(|_| error("error.file.read_failed"))
+    let bytes = fs::read(path).map_err(|err| {
+        with_detail(
+            error("error.app.corrupted"),
+            format!("read {}: {err}", path_utf8(path)),
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|err| {
+        with_detail(
+            error("error.app.corrupted"),
+            format!("utf8 {}: {err}", path_utf8(path)),
+        )
+    })
 }
 
 pub fn write(path: &Path, text: &str) -> Result<(), Error> {
@@ -24,7 +33,12 @@ pub fn write(path: &Path, text: &str) -> Result<(), Error> {
         file.flush()?;
         Ok(())
     })();
-    result.map_err(|_| error_with("error.file.write_failed", vec![arg(path_utf8(path))]))
+    result.map_err(|err| {
+        with_detail(
+            error("error.storage.write_failed"),
+            format!("write {}: {err}", path_utf8(path)),
+        )
+    })
 }
 
 pub fn executable_path() -> Result<PathBuf, Error> {
@@ -38,7 +52,7 @@ pub fn executable_path() -> Result<PathBuf, Error> {
             ERROR_INSUFFICIENT_BUFFER.0
         };
         return Err(with_detail(
-            error("error.file.executable_directory"),
+            error("error.unexpected"),
             format!("GetModuleFileNameW: {code}"),
         ));
     }
@@ -48,9 +62,12 @@ pub fn executable_path() -> Result<PathBuf, Error> {
 
 pub fn executable_directory() -> Result<PathBuf, Error> {
     let path = executable_path()?;
-    path.parent()
-        .map(|p| p.to_path_buf())
-        .ok_or_else(|| error("error.file.executable_directory"))
+    path.parent().map(|p| p.to_path_buf()).ok_or_else(|| {
+        with_detail(
+            error("error.unexpected"),
+            "executable_directory missing parent",
+        )
+    })
 }
 
 pub fn data_directory() -> Result<PathBuf, Error> {
@@ -58,11 +75,8 @@ pub fn data_directory() -> Result<PathBuf, Error> {
     let root = dir.join("data");
     if let Err(err) = fs::create_dir_all(&root) {
         return Err(with_detail(
-            error_with(
-                "error.app.create_data_directory",
-                vec![arg(path_utf8(&root))],
-            ),
-            err.to_string(),
+            error("error.storage.write_failed"),
+            format!("create_dir_all {}: {err}", path_utf8(&root)),
         ));
     }
     Ok(root)

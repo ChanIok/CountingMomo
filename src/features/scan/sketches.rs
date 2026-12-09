@@ -143,7 +143,10 @@ fn settled_frame_after(
         ctx.session.last_frame = Some(frame.bgr.clone());
         return Ok(frame);
     }
-    Err(error("error.scan.sample_timeout"))
+    Err(crate::core::with_detail(
+        error("error.scan.interrupted"),
+        "sketches sample_timeout",
+    ))
 }
 
 fn capture_fresh_frame(ctx: &mut WorkerContext, delay_ms: u64) -> Result<Option<Frame>, Error> {
@@ -2837,8 +2840,12 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
     publish_progress(ctx);
 
     let first = wait_frame(ctx, 0, 8.0, false);
-    let initial = runtime::must(&ctrl, first)?
-        .ok_or_else(|| runtime::fail(&ctrl, error("error.scan.sample_timeout")))?;
+    let initial = runtime::must(&ctrl, first)?.ok_or_else(|| {
+        runtime::fail(
+            &ctrl,
+            crate::core::with_detail(error("error.scan.interrupted"), "sketches initial timeout"),
+        )
+    })?;
 
     let tab_count = count_visible_tabs(&initial.bgr, &ui);
     let slot_summary = (0..MAX_TABS.min(tab_count + 1))
@@ -2856,7 +2863,13 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
         selected_tab(&initial.bgr, &ui, tab_count)
     ));
     if tab_count < 4 {
-        return Err(runtime::fail(&ctrl, error("error.scan.sketches_not_found")));
+        return Err(runtime::fail(
+            &ctrl,
+            crate::core::error_with(
+                "error.page.not_found",
+                vec![crate::core::text_key("mode.sketches")],
+            ),
+        ));
     }
 
     // Tab 0 is always Miracle Outfits (skipped along with Legendary Outfits).

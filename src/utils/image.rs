@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{PCWSTR, Result as WinResult};
 
-use crate::core::{Error, arg, error, error_with};
+use crate::core::{Error, error, with_detail};
 use crate::utils::string::{path_utf8, to_wide_os};
 use crate::vision::BgrImage;
 
@@ -54,16 +54,19 @@ pub fn load_memory(bytes: &[u8], name: &str) -> Result<BgrImage, Error> {
     })();
 
     loaded.map_err(|err| {
-        error_with(
-            "error.image.read_failed",
-            vec![arg(format!("{:08x}", err.code().0 as u32)), arg(name)],
+        with_detail(
+            error("error.app.corrupted"),
+            format!("load_memory {name}: {:08x}", err.code().0 as u32),
         )
     })
 }
 
 pub fn save_png(path: &Path, bgr: &BgrImage) -> Result<(), Error> {
     if bgr.is_empty() {
-        return Err(error("error.image.invalid_pixels"));
+        return Err(with_detail(
+            error("error.storage.write_failed"),
+            "save_png: empty image",
+        ));
     }
 
     let wide = to_wide_os(path.as_os_str());
@@ -96,12 +99,9 @@ pub fn save_png(path: &Path, bgr: &BgrImage) -> Result<(), Error> {
     })();
 
     saved.map_err(|err| {
-        error_with(
-            "error.image.save_failed",
-            vec![
-                arg(format!("{:08x}", err.code().0 as u32)),
-                arg(path_utf8(path)),
-            ],
+        with_detail(
+            error("error.storage.write_failed"),
+            format!("save_png {}: {:08x}", path_utf8(path), err.code().0 as u32),
         )
     })
 }

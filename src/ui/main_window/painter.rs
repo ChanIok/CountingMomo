@@ -1,17 +1,21 @@
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_ALIASED, ID2D1DeviceContext};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1DeviceContext,
+};
 use windows_numerics::Matrix3x2;
 
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg};
-use crate::features::scan::catalog::{self, CatalogStatus};
+use crate::features::scan::catalog::CatalogStatus;
 use crate::features::scan::{Phase, ScanMode, Stage};
-use crate::ui::button::{self, Accessory, Action, Spec, Style};
+use crate::ui::button::{self, Accessory, Action, Glyph, Spec, Style, ThemeChoice};
 use crate::ui::composition;
-use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, point_f, rect_f};
-use crate::ui::main_window::layout::HEADER_BOTTOM;
+use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, Weight, point_f, rect_f};
+use crate::ui::main_window::layout::{METRIC_CARD_HEIGHT, WARNING_FONT_SIZE};
 use crate::ui::main_window::{Page, State};
-use crate::ui::theme::{self, Palette};
+use crate::ui::theme::{self, Palette, radius};
+
+const PROMPT_INSET_X: f32 = 16.0;
 
 fn format_count(value: i32) -> String {
     let raw = value.to_string();
@@ -31,58 +35,127 @@ fn format_count(value: i32) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_metrics(
+fn format_elapsed(state: &AppState, seconds: i64) -> String {
+    let secs = seconds.max(0);
+    if secs < 60 {
+        i18n::tr_with(state, "summary.elapsed_sec", vec![arg(secs)])
+    } else {
+        i18n::tr_with(
+            state,
+            "summary.elapsed_min",
+            vec![arg(secs / 60), arg(secs % 60)],
+        )
+    }
+}
+
+fn stage_label(state: &AppState, stage: Stage) -> String {
+    let key = match stage {
+        Stage::Preparing => "scan.stage.preparing",
+        Stage::DownloadingCatalog => "scan.stage.downloading_catalog",
+        Stage::AdjustingWindow => "scan.stage.adjusting_window",
+        Stage::WaitingForeground => "scan.stage.waiting_foreground",
+        Stage::WaitingLayout => "scan.stage.waiting_layout",
+        Stage::SwitchingCategory => "scan.stage.switching_category",
+        Stage::Collecting => "scan.stage.collecting",
+        Stage::Completed => "scan.stage.completed",
+    };
+    i18n::tr(state, key)
+}
+
+fn draw_island(target: &ID2D1DeviceContext, rect: D2D_RECT_F, colors: &Palette, px: f32) {
+    drawing::fill(target, rect, colors.island, radius::SURFACE);
+    if colors.high_contrast {
+        drawing::outline(target, rect, colors.text, radius::SURFACE, px);
+    }
+}
+
+fn draw_prompt_title(
     state: &AppState,
     target: &ID2D1DeviceContext,
     rect: D2D_RECT_F,
-    first_label: &str,
-    first_value: &str,
-    second_label: &str,
-    second_value: &str,
+    key: &str,
     colors: &Palette,
-    value_size: f32,
 ) {
-    let middle = (rect.left + rect.right) * 0.5;
-    drawing::text(
+    drawing::text_single_line(
         state,
         target,
-        first_label,
-        rect_f(rect.left, rect.top, middle - 20.0, rect.top + 20.0),
-        13.0,
+        &i18n::tr(state, key),
+        rect,
+        12.0,
         colors.muted,
         Alignment::Leading,
         DEFAULT_FONT,
     );
-    drawing::text(
-        state,
-        target,
-        first_value,
-        rect_f(rect.left, rect.top + 24.0, middle - 20.0, rect.bottom),
-        value_size,
-        colors.text,
-        Alignment::Leading,
-        DEFAULT_FONT,
+}
+
+fn draw_failure_card(
+    state: &AppState,
+    target: &ID2D1DeviceContext,
+    mut rect: D2D_RECT_F,
+    message: &str,
+    colors: &Palette,
+) {
+    let text_width = rect.right - rect.left - 2.0 * PROMPT_INSET_X;
+    let Some((text, height)) = drawing::wrapped_text_layout(state, message, text_width, 13.0)
+    else {
+        return;
+    };
+    rect.bottom = rect.bottom.max(rect.top + height.ceil() + 24.0);
+    drawing::fill(target, rect, colors.danger_bg, radius::CONTAINER);
+    let origin = point_f(
+        rect.left + PROMPT_INSET_X,
+        (rect.top + rect.bottom - height) * 0.5,
     );
-    drawing::text(
+    if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&colors.danger_fg, None) } {
+        unsafe { target.DrawTextLayout(origin, &text, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+    }
+}
+
+fn draw_metric_card(
+    state: &AppState,
+    target: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    label: &str,
+    value: &str,
+    value_muted: bool,
+    colors: &Palette,
+) {
+    drawing::fill(target, rect, colors.sub, radius::CONTAINER);
+    // Center the label and number together when a notice reduces the card height.
+    let content_top = (rect.top + rect.bottom - METRIC_CARD_HEIGHT) * 0.5;
+    drawing::text_single_line(
         state,
         target,
-        second_label,
-        rect_f(middle + 24.0, rect.top, rect.right, rect.top + 20.0),
-        13.0,
+        label,
+        rect_f(
+            rect.left + 16.0,
+            content_top + 16.0,
+            rect.right - 16.0,
+            content_top + 34.0,
+        ),
+        12.0,
         colors.muted,
         Alignment::Leading,
         DEFAULT_FONT,
     );
-    drawing::text(
+    drawing::text_tabular(
         state,
         target,
-        second_value,
-        rect_f(middle + 24.0, rect.top + 24.0, rect.right, rect.bottom),
-        value_size,
-        colors.text,
+        value,
+        rect_f(
+            rect.left + 16.0,
+            content_top + 40.0,
+            rect.right - 16.0,
+            content_top + METRIC_CARD_HEIGHT - 14.0,
+        ),
+        30.0,
+        if value_muted && !colors.high_contrast {
+            colors.muted
+        } else {
+            colors.text
+        },
         Alignment::Leading,
-        DEFAULT_FONT,
+        Weight::SemiBold,
     );
 }
 
@@ -96,315 +169,377 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
         window.width as f32 * 96.0 / window.dpi as f32,
         window.height as f32 * 96.0 / window.dpi as f32,
     );
-    let mut result = Vec::new();
+    let mut specs = Vec::new();
 
-    let make_button = |action: Action,
-                       label: String,
-                       bounds: D2D_RECT_F,
-                       style: Style,
-                       enabled: bool,
-                       body: bool,
-                       icon: &str| {
-        let mut adjusted = bounds;
-        let clip = if body {
-            adjusted.top -= window.scroll_y;
-            adjusted.bottom -= window.scroll_y;
-            layout.scroll_viewport
+    let mut push = |spec: Spec| {
+        if spec.bounds.right > spec.bounds.left && spec.bounds.bottom > spec.bounds.top {
+            specs.push(spec);
+        }
+    };
+
+    // Titlebar controls (conditional Update -> Settings -> Minimize -> Close).
+    if layout.title_update.right > layout.title_update.left {
+        let (action, enabled) = if view.exe_update_required.is_some() {
+            (Action::OpenReleases, true)
         } else {
-            full_clip
+            (Action::RefreshCatalog, !active && !view.catalog_checking)
         };
-        Spec {
+        push(Spec {
             action,
-            label,
-            subtitle: String::new(),
-            value: String::new(),
-            accessory: Accessory::None,
-            bounds: adjusted,
-            clip,
-            style,
+            label: i18n::tr(state, "action.update"),
+            bounds: layout.title_update,
+            clip: full_clip,
+            style: Style::TitleUpdate,
+            align: Alignment::Center,
+            on_canvas: true,
             enabled,
-            icon: icon.to_string(),
             focused: view.focused == action,
-            selected: false,
-        }
-    };
-
-    let make_setting_value = |action: Action,
-                              label: String,
-                              subtitle: String,
-                              value: String,
-                              bounds: D2D_RECT_F,
-                              enabled: bool,
-                              selected: bool| {
-        let mut adjusted = bounds;
-        adjusted.top -= window.scroll_y;
-        adjusted.bottom -= window.scroll_y;
-        Spec {
-            action,
-            label,
-            subtitle,
-            value,
-            accessory: Accessory::Value,
-            bounds: adjusted,
-            clip: layout.scroll_viewport,
-            style: Style::Secondary,
-            enabled,
-            icon: String::new(),
-            focused: view.focused == action,
-            selected,
-        }
-    };
-
-    let make_setting_switch =
-        |action: Action, label: String, subtitle: String, bounds: D2D_RECT_F, on: bool| {
-            let mut adjusted = bounds;
-            adjusted.top -= window.scroll_y;
-            adjusted.bottom -= window.scroll_y;
-            Spec {
-                action,
-                label,
-                subtitle,
-                value: String::new(),
-                accessory: Accessory::Switch(on),
-                bounds: adjusted,
-                clip: layout.scroll_viewport,
-                style: Style::Secondary,
-                enabled: true,
-                icon: String::new(),
-                focused: view.focused == action,
-                selected: false,
-            }
-        };
-
-    // Push buttons in natural visual order (Header -> Mode tabs -> Card body -> Footer) for Tab navigation.
-    if view.exe_update_required.is_some() {
-        result.push(make_button(
-            Action::OpenReleases,
-            i18n::tr(state, "action.update_app"),
-            layout.header_action,
-            Style::Quiet,
-            true,
-            false,
-            "\u{E8A7}",
-        ));
-    } else if view.page != Page::Settings
-        && !view.catalog_checking
-        && matches!(
-            view.catalog_status,
-            CatalogStatus::Missing | CatalogStatus::Invalid | CatalogStatus::CatalogTooOld { .. }
-        )
-    {
-        result.push(make_button(
-            Action::RefreshCatalog,
-            i18n::tr(state, "action.download_catalog"),
-            layout.header_action,
-            Style::Quiet,
-            !active,
-            false,
-            "\u{E896}",
-        ));
+            ..Default::default()
+        });
     }
-    if view.page == Page::Main {
-        result.push(make_button(
-            Action::Settings,
-            i18n::tr(state, "action.settings"),
-            layout.settings,
-            Style::Quiet,
-            !active,
-            false,
-            "\u{E713}",
-        ));
-        if !active {
+
+    push(Spec {
+        action: Action::Settings,
+        bounds: layout.title_settings,
+        clip: full_clip,
+        style: Style::Ghost,
+        glyph: Glyph::Settings,
+        align: Alignment::Center,
+        on_canvas: true,
+        enabled: !active,
+        focused: view.focused == Action::Settings,
+        subtle_text: true,
+        ..Default::default()
+    });
+
+    push(Spec {
+        action: Action::Minimize,
+        bounds: layout.title_minimize,
+        clip: full_clip,
+        style: Style::Ghost,
+        glyph: Glyph::Minimize,
+        align: Alignment::Center,
+        on_canvas: true,
+        enabled: true,
+        focused: view.focused == Action::Minimize,
+        subtle_text: true,
+        ..Default::default()
+    });
+
+    push(Spec {
+        action: Action::Close,
+        bounds: layout.title_close,
+        clip: full_clip,
+        style: Style::Close,
+        glyph: Glyph::Close,
+        align: Alignment::Center,
+        on_canvas: true,
+        enabled: true,
+        focused: view.focused == Action::Close,
+        ..Default::default()
+    });
+
+    if matches!(view.page, Page::Details | Page::Settings) {
+        push(Spec {
+            action: Action::Back,
+            bounds: layout.back,
+            clip: full_clip,
+            style: Style::Ghost,
+            glyph: Glyph::Back,
+            enabled: true,
+            focused: view.focused == Action::Back,
+            ..Default::default()
+        });
+    }
+
+    match view.page {
+        Page::Main => {
+            // Left navigation island: 3 strictly equal-width modes + bottom external links.
             let modes = [
                 (ScanMode::Compendium, "mode.compendium"),
                 (ScanMode::Sketches, "mode.sketches"),
                 (ScanMode::Rejuvenate, "mode.rejuvenate"),
             ];
             for (idx, (mode, key)) in modes.into_iter().enumerate() {
-                let mut bounds = layout.mode_buttons[idx];
-                bounds.top -= window.scroll_y;
-                bounds.bottom -= window.scroll_y;
-                result.push(Spec {
+                push(Spec {
                     action: Action::SelectMode(mode),
                     label: i18n::tr(state, key),
-                    subtitle: String::new(),
-                    value: String::new(),
-                    accessory: Accessory::None,
-                    bounds,
-                    clip: layout.scroll_viewport,
-                    style: Style::Segment,
-                    enabled: true,
-                    icon: String::new(),
-                    focused: view.focused == Action::SelectMode(mode),
+                    bounds: layout.mode_buttons[idx],
+                    clip: full_clip,
+                    style: Style::NavItem,
+                    align: Alignment::Leading,
+                    enabled: !active,
                     selected: view.mode == mode,
+                    focused: view.focused == Action::SelectMode(mode),
+                    ..Default::default()
                 });
             }
-        }
 
-        let label = match view.phase {
-            Phase::Stopping => i18n::tr(state, "action.stopping"),
-            Phase::Running => i18n::tr(state, "action.stop"),
-            Phase::Completed => {
-                if view.copied {
-                    i18n::tr(state, "action.copied")
-                } else {
-                    i18n::tr(state, "action.copy")
+            push(Spec {
+                action: Action::Website,
+                label: i18n::tr(state, "action.website"),
+                bounds: layout.nav_website,
+                clip: full_clip,
+                style: Style::Ghost,
+                glyph: Glyph::External,
+                align: Alignment::Leading,
+                enabled: true,
+                focused: view.focused == Action::Website,
+                subtle_text: true,
+                ..Default::default()
+            });
+
+            push(Spec {
+                action: Action::Repository,
+                label: i18n::tr(state, "action.github"),
+                bounds: layout.nav_github,
+                clip: full_clip,
+                style: Style::Ghost,
+                glyph: Glyph::External,
+                align: Alignment::Leading,
+                enabled: true,
+                focused: view.focused == Action::Repository,
+                subtle_text: true,
+                ..Default::default()
+            });
+
+            // Right workspace island interactive controls.
+            match view.phase {
+                Phase::Ready | Phase::Stopped => {
+                    push(Spec {
+                        action: Action::Primary,
+                        label: i18n::tr(state, "action.start"),
+                        bounds: layout.primary,
+                        clip: full_clip,
+                        style: Style::Primary,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::Primary,
+                        ..Default::default()
+                    });
+                }
+                Phase::Running | Phase::Stopping => {
+                    let label = if view.phase == Phase::Stopping {
+                        i18n::tr(state, "action.stopping")
+                    } else {
+                        i18n::tr(state, "action.stop")
+                    };
+                    push(Spec {
+                        action: Action::Primary,
+                        label,
+                        bounds: layout.primary,
+                        clip: full_clip,
+                        style: Style::Secondary,
+                        align: Alignment::Center,
+                        enabled: view.phase != Phase::Stopping,
+                        focused: view.focused == Action::Primary,
+                        ..Default::default()
+                    });
+                }
+                Phase::Completed if view.has_success => {
+                    push(Spec {
+                        action: Action::Details,
+                        label: i18n::tr(state, "action.details"),
+                        bounds: layout.details,
+                        clip: full_clip,
+                        style: Style::Ghost,
+                        glyph: Glyph::Chevron,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::Details,
+                        subtle_text: true,
+                        ..Default::default()
+                    });
+
+                    if !view.warning.is_empty() {
+                        if view.diagnostic {
+                            push(Spec {
+                                action: Action::Diagnostic,
+                                label: i18n::tr(state, "action.diagnostics_short"),
+                                bounds: layout.warning_diag,
+                                clip: full_clip,
+                                style: Style::WarningLink,
+                                align: Alignment::Center,
+                                enabled: true,
+                                focused: view.focused == Action::Diagnostic,
+                                ..Default::default()
+                            });
+                        }
+                        push(Spec {
+                            action: Action::ReportIssue,
+                            label: i18n::tr(state, "action.report_issue"),
+                            bounds: layout.warning_feedback,
+                            clip: full_clip,
+                            style: Style::WarningLink,
+                            glyph: Glyph::External,
+                            align: Alignment::Center,
+                            enabled: true,
+                            focused: view.focused == Action::ReportIssue,
+                            ..Default::default()
+                        });
+                    }
+
+                    push(Spec {
+                        action: Action::Save,
+                        label: i18n::tr(state, "action.save"),
+                        bounds: layout.save,
+                        clip: full_clip,
+                        style: Style::Ghost,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::Save,
+                        subtle_text: true,
+                        ..Default::default()
+                    });
+
+                    push(Spec {
+                        action: Action::Secondary,
+                        label: i18n::tr(state, "action.rescan"),
+                        bounds: layout.secondary,
+                        clip: full_clip,
+                        style: Style::Ghost,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::Secondary,
+                        subtle_text: true,
+                        ..Default::default()
+                    });
+
+                    push(Spec {
+                        action: Action::Primary,
+                        label: if view.copied {
+                            i18n::tr(state, "action.copied")
+                        } else {
+                            i18n::tr(state, "action.copy")
+                        },
+                        bounds: layout.primary,
+                        clip: full_clip,
+                        style: Style::Primary,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::Primary,
+                        ..Default::default()
+                    });
+                }
+                _ => {
+                    if view.diagnostic {
+                        push(Spec {
+                            action: Action::Diagnostic,
+                            label: i18n::tr(state, "action.open_logs"),
+                            bounds: layout.diagnostic,
+                            clip: full_clip,
+                            style: Style::Ghost,
+                            align: Alignment::Center,
+                            enabled: true,
+                            focused: view.focused == Action::Diagnostic,
+                            subtle_text: true,
+                            ..Default::default()
+                        });
+                    }
+                    push(Spec {
+                        action: Action::ReportIssue,
+                        label: i18n::tr(state, "action.report_issue"),
+                        bounds: layout.report_issue,
+                        clip: full_clip,
+                        style: Style::Ghost,
+                        glyph: Glyph::External,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::ReportIssue,
+                        subtle_text: true,
+                        ..Default::default()
+                    });
+                    push(Spec {
+                        action: Action::Primary,
+                        label: i18n::tr(state, "action.rescan"),
+                        bounds: layout.primary,
+                        clip: full_clip,
+                        style: Style::Primary,
+                        align: Alignment::Center,
+                        enabled: true,
+                        focused: view.focused == Action::Primary,
+                        ..Default::default()
+                    });
                 }
             }
-            Phase::Ready => i18n::tr(state, "action.start"),
-            Phase::Stopped | Phase::Failed => i18n::tr(state, "action.retry"),
-        };
-        result.push(make_button(
-            Action::Primary,
-            label,
-            layout.primary,
-            Style::Primary,
-            view.phase != Phase::Stopping,
-            true,
-            "",
-        ));
-
-        if view.phase == Phase::Completed {
-            result.push(make_button(
-                Action::Details,
-                i18n::tr(state, "action.details"),
-                layout.details,
-                Style::Quiet,
-                true,
-                false,
-                "\u{E8FD}",
-            ));
-            result.push(make_button(
-                Action::Save,
-                i18n::tr(state, "action.save"),
-                layout.save,
-                Style::Quiet,
-                true,
-                false,
-                "\u{E74E}",
-            ));
         }
-        let show_diag_on_main = matches!(
-            view.phase,
-            Phase::Failed | Phase::Stopped | Phase::Completed
-        );
-        if view.diagnostic && show_diag_on_main {
-            result.push(make_button(
-                Action::Diagnostic,
-                i18n::tr(state, "action.diagnostics"),
-                layout.diagnostic,
-                Style::Quiet,
-                !active,
-                false,
-                "\u{E8B7}",
-            ));
-        }
-        if !active && view.has_success {
-            let (secondary_label, secondary_icon) = if view.phase == Phase::Completed {
-                (i18n::tr(state, "action.scan_again"), "\u{E72C}")
-            } else if view.copied {
-                (i18n::tr(state, "action.previous_copied"), "")
-            } else {
-                (i18n::tr(state, "action.copy_previous"), "")
-            };
-            result.push(make_button(
-                Action::Secondary,
-                secondary_label,
-                layout.secondary,
-                Style::Quiet,
-                true,
-                false,
-                secondary_icon,
-            ));
-        }
-    } else {
-        result.push(make_button(
-            Action::Back,
-            i18n::tr(state, "action.back"),
-            layout.settings,
-            Style::Quiet,
-            true,
-            false,
-            "\u{E72B}",
-        ));
-        if view.page == Page::Settings {
-            result.push(make_setting_value(
-                Action::Theme,
-                i18n::tr(state, "settings.theme"),
-                String::new(),
-                view.theme_label.clone(),
-                layout.theme,
-                true,
-                false,
-            ));
-            result.push(make_setting_value(
-                Action::Language,
-                i18n::tr(state, "settings.language"),
-                String::new(),
-                view.language_label.clone(),
-                layout.language,
-                true,
-                false,
-            ));
-            result.push(make_setting_value(
-                Action::StopKey,
-                i18n::tr(state, "settings.stop_key"),
-                String::new(),
-                view.stop_key_value.clone(),
-                layout.stop_key,
-                !active,
-                view.recording_stop_key,
-            ));
-            result.push(make_setting_switch(
-                Action::DebugDiagnostics,
-                i18n::tr(state, "settings.debug_diagnostics"),
-                i18n::tr(state, "settings.debug_diagnostics_desc"),
-                layout.debug_diagnostics,
-                view.debug_diagnostics,
-            ));
-            result.push(make_setting_value(
-                Action::RefreshCatalog,
-                i18n::tr(state, "settings.catalog"),
-                view.catalog_status_note.clone(),
-                view.catalog_action_label.clone(),
-                layout.catalog_refresh,
-                !active && !view.catalog_checking,
-                view.catalog_checking,
-            ));
-            if view.diagnostic {
-                result.push(make_button(
-                    Action::Diagnostic,
-                    i18n::tr(state, "action.diagnostics"),
-                    layout.diagnostic,
-                    Style::Quiet,
-                    !active,
-                    false,
-                    "\u{E8B7}",
-                ));
+        Page::Details => {}
+        Page::Settings => {
+            let themes = [
+                (ThemeChoice::System, "settings.theme_system"),
+                (ThemeChoice::Light, "settings.theme_light"),
+                (ThemeChoice::Dark, "settings.theme_dark"),
+            ];
+            for (idx, (choice, key)) in themes.into_iter().enumerate() {
+                push(Spec {
+                    action: Action::SetTheme(choice),
+                    label: i18n::tr(state, key),
+                    bounds: layout.theme_buttons[idx],
+                    clip: full_clip,
+                    style: Style::SegmentItem,
+                    align: Alignment::Center,
+                    enabled: true,
+                    selected: view.theme == choice.as_str(),
+                    focused: view.focused == Action::SetTheme(choice),
+                    ..Default::default()
+                });
             }
-            result.push(make_button(
-                Action::Repository,
-                view.repository_label.clone(),
-                layout.repository,
-                Style::Quiet,
-                true,
-                false,
-                "\u{E8A7}",
-            ));
-        } else {
-            result.push(make_button(
-                Action::Save,
-                i18n::tr(state, "action.save"),
-                layout.save,
-                Style::Quiet,
-                true,
-                false,
-                "\u{E74E}",
-            ));
+
+            push(Spec {
+                action: Action::Language,
+                label: view.language_label.clone(),
+                bounds: layout.language_btn,
+                clip: full_clip,
+                style: Style::Secondary,
+                align: Alignment::Center,
+                enabled: true,
+                focused: view.focused == Action::Language,
+                ..Default::default()
+            });
+
+            push(Spec {
+                action: Action::StopKey,
+                label: view.stop_key_value.clone(),
+                bounds: layout.stop_key_btn,
+                clip: full_clip,
+                style: Style::Secondary,
+                align: Alignment::Center,
+                enabled: !active,
+                selected: view.recording_stop_key,
+                accent_text: view.recording_stop_key,
+                danger_text: !view.recording_stop_key && !view.hotkey_available,
+                focused: view.focused == Action::StopKey,
+                ..Default::default()
+            });
+
+            push(Spec {
+                action: Action::DebugDiagnostics,
+                accessory: Accessory::Switch(view.debug_diagnostics),
+                bounds: layout.diag_switch,
+                clip: full_clip,
+                style: Style::Ghost,
+                align: Alignment::Center,
+                enabled: true,
+                focused: view.focused == Action::DebugDiagnostics,
+                ..Default::default()
+            });
+
+            push(Spec {
+                action: Action::RefreshCatalog,
+                label: view.catalog_action_label.clone(),
+                bounds: layout.catalog_btn,
+                clip: full_clip,
+                style: Style::Secondary,
+                align: Alignment::Center,
+                enabled: !active && !view.catalog_checking,
+                selected: view.catalog_checking,
+                focused: view.focused == Action::RefreshCatalog,
+                ..Default::default()
+            });
         }
     }
 
-    result
+    specs
 }
 
 pub fn paint(state: &AppState) -> Result<(), Error> {
@@ -418,9 +553,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
         let mut window = state.main_window.borrow_mut();
         composition::create(state, &mut window.composition, hwnd)?;
 
-        let width = window.width as f32 * 96.0 / window.dpi as f32;
         if window.redraw {
-            let material = window.material;
             let scroll_y = window.scroll_y;
             let view = window.view.clone();
             let layout = window.layout;
@@ -435,723 +568,540 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                 pixel_h,
                 dpi,
                 |target, origin| {
-                    let clear_color = if material {
-                        D2D1_COLOR_F {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        }
-                    } else {
-                        colors.background
-                    };
-                    unsafe { target.Clear(Some(&clear_color)) };
+                    unsafe { target.Clear(Some(&colors.canvas)) };
 
                     let px = 96.0 / dpi as f32;
-                    let half_px = 0.5 * px;
 
-                    let bar = layout.catalog_bar;
-                    let bar_w = (bar.right - bar.left).max(0.0);
-                    let draw_catalog_bar =
-                        |badge_text: &str,
-                         detail_text: &str,
-                         pill_fill: D2D1_COLOR_F,
-                         pill_border: Option<D2D1_COLOR_F>,
-                         badge_color: D2D1_COLOR_F,
-                         detail_color: D2D1_COLOR_F| {
-                            let measured = drawing::measure_text_width(
-                                state,
-                                badge_text,
-                                12.0,
-                                true,
-                                DEFAULT_FONT,
-                            );
-                            let pill_w = (measured + 16.0).clamp(48.0, bar_w);
-                            let pill = if pill_border.is_some() {
-                                rect_f(
-                                    bar.left + half_px,
-                                    bar.top + half_px,
-                                    (bar.left + pill_w - half_px).max(bar.left + half_px),
-                                    bar.bottom - half_px,
-                                )
-                            } else {
-                                rect_f(bar.left, bar.top, bar.left + pill_w, bar.bottom)
-                            };
-                            drawing::fill(target, pill, pill_fill, 4.0);
-                            if let Some(border) = pill_border {
-                                drawing::outline(target, pill, border, 4.0, px);
-                            }
-                            drawing::text_single_line_semibold(
-                                state,
-                                target,
-                                badge_text,
-                                rect_f(bar.left, bar.top, bar.left + pill_w, bar.bottom),
-                                12.0,
-                                badge_color,
-                                Alignment::Center,
-                                DEFAULT_FONT,
-                            );
-                            let detail_left = bar.left + pill_w + 8.0;
-                            if detail_left + 12.0 < bar.right {
-                                drawing::text_single_line(
-                                    state,
-                                    target,
-                                    detail_text,
-                                    rect_f(detail_left, bar.top, bar.right, bar.bottom),
-                                    12.5,
-                                    detail_color,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            }
-                        };
+                    // Custom 40px titlebar brand.
+                    drawing::app_icon(target, layout.brand_icon);
+                    drawing::text_single_line(
+                        state,
+                        target,
+                        &i18n::tr(state, "app.name"),
+                        layout.brand_title,
+                        12.0,
+                        colors.muted,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
 
-                    if let Some(req) = &view.exe_update_required {
-                        let badge_text = i18n::tr(state, "catalog.exe_too_old_badge");
-                        let detail_text = if req.min_version.is_unbounded() {
-                            i18n::tr(state, "catalog.exe_too_old_detail_generic")
-                        } else {
-                            i18n::tr_with(
-                                state,
-                                "catalog.exe_too_old_detail",
-                                vec![arg(req.min_version)],
-                            )
-                        };
-                        draw_catalog_bar(
-                            &badge_text,
-                            &detail_text,
-                            colors.soft,
-                            Some(colors.danger),
-                            colors.danger,
-                            colors.danger,
-                        );
-                    } else if view.catalog_checking
-                        && !matches!(view.catalog_status, CatalogStatus::Ready(_))
-                    {
-                        let badge_text = i18n::tr(state, "catalog.downloading_badge");
-                        let detail_text = i18n::tr(state, "catalog.downloading_detail");
-                        draw_catalog_bar(
-                            &badge_text,
-                            &detail_text,
-                            colors.soft,
-                            Some(colors.accent),
-                            colors.accent,
-                            colors.muted,
-                        );
-                    } else {
-                        match &view.catalog_status {
-                            CatalogStatus::Ready(meta) => {
-                                let badge_text = i18n::tr_with(
-                                    state,
-                                    "catalog.version_badge",
-                                    vec![arg(&meta.game_version)],
-                                );
-                                let detail_text = if view.catalog_checking {
-                                    i18n::tr(state, "catalog.checking")
-                                } else {
-                                    i18n::tr_with(
+                    match view.page {
+                        Page::Main => {
+                            draw_island(target, layout.nav_island, &colors, px);
+                            draw_island(target, layout.work_island, &colors, px);
+
+                            match view.phase {
+                                Phase::Ready | Phase::Stopped => {
+                                    draw_prompt_title(
                                         state,
-                                        "catalog.updated",
-                                        vec![arg(catalog::format_local_timestamp(
-                                            meta.generated_at,
-                                        ))],
-                                    )
-                                };
-                                draw_catalog_bar(
-                                    &badge_text,
-                                    &detail_text,
-                                    colors.accent,
-                                    None,
-                                    colors.accent_text,
-                                    colors.muted,
-                                );
-                            }
-                            CatalogStatus::CatalogTooOld { .. } => {
-                                let badge_text = i18n::tr(state, "catalog.incompatible_badge");
-                                let detail_text = i18n::tr(state, "catalog.incompatible_detail");
-                                draw_catalog_bar(
-                                    &badge_text,
-                                    &detail_text,
-                                    colors.soft,
-                                    Some(colors.danger),
-                                    colors.danger,
-                                    colors.danger,
-                                );
-                            }
-                            CatalogStatus::Missing | CatalogStatus::Invalid => {
-                                let (badge_text, detail_text) =
-                                    if view.catalog_status == CatalogStatus::Missing {
+                                        target,
+                                        layout.eyebrow,
+                                        "scan.open_in_game",
+                                        &colors,
+                                    );
+                                    drawing::fill(
+                                        target,
+                                        layout.content_box,
+                                        colors.sub,
+                                        radius::CONTAINER,
+                                    );
+                                    let path_key = match view.mode {
+                                        ScanMode::Compendium => "scan.path.compendium",
+                                        ScanMode::Sketches => "scan.path.sketches",
+                                        ScanMode::Rejuvenate => "scan.path.rejuvenate",
+                                    };
+                                    drawing::text_single_line(
+                                        state,
+                                        target,
+                                        &i18n::tr(state, path_key),
+                                        rect_f(
+                                            layout.content_box.left + PROMPT_INSET_X,
+                                            layout.content_box.top,
+                                            layout.content_box.right - PROMPT_INSET_X,
+                                            layout.content_box.bottom,
+                                        ),
+                                        16.0,
+                                        colors.text,
+                                        Alignment::Leading,
+                                        DEFAULT_FONT,
+                                    );
+
+                                    let (hint_text, hint_color) = if !view.game_running {
+                                        (i18n::tr(state, "scan.start_game"), colors.muted)
+                                    } else if !view.hotkey_available {
                                         (
-                                            i18n::tr(state, "catalog.missing_badge"),
-                                            i18n::tr(state, "catalog.missing_detail"),
+                                            i18n::tr_with(
+                                                state,
+                                                "scan.hotkey_unavailable",
+                                                vec![arg(&view.stop_key_label)],
+                                            ),
+                                            colors.warn_fg,
                                         )
                                     } else {
                                         (
-                                            i18n::tr(state, "catalog.invalid_badge"),
-                                            i18n::tr(state, "catalog.invalid_detail"),
+                                            i18n::tr_with(
+                                                state,
+                                                "scan.stop_hint",
+                                                vec![arg(&view.stop_key_label)],
+                                            ),
+                                            colors.subtle,
                                         )
                                     };
-                                draw_catalog_bar(
-                                    &badge_text,
-                                    &detail_text,
-                                    colors.soft,
-                                    Some(colors.danger),
-                                    colors.danger,
-                                    colors.danger,
-                                );
-                            }
-                            CatalogStatus::ExeTooOld(_) => {}
-                        }
-                    }
-
-                    let max_scroll = layout.max_scroll();
-
-                    if layout.inner_scroll {
-                        // Fixed rounded card with pinned heading; only inner list viewport scrolls.
-                        drawing::fill(target, layout.card, colors.card, 8.0);
-                        drawing::text_semibold(
-                            state,
-                            target,
-                            &i18n::tr(state, "action.details"),
-                            layout.heading,
-                            16.0,
-                            colors.text,
-                            Alignment::Leading,
-                            DEFAULT_FONT,
-                        );
-
-                        let vp = layout.scroll_viewport;
-                        let scrolled = Matrix3x2::translation(origin.m31, origin.m32 - scroll_y);
-                        unsafe {
-                            target.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_ALIASED);
-                            target.SetTransform(&scrolled);
-                        }
-
-                        if view.page == Page::Details {
-                            if !view.warning.is_empty() {
-                                drawing::fill(target, layout.warning, colors.soft, 6.0);
-                                drawing::outline(target, layout.warning, colors.danger, 6.0, px);
-                                drawing::text(
-                                    state,
-                                    target,
-                                    &view.warning,
-                                    rect_f(
-                                        layout.warning.left + 10.0,
-                                        layout.warning.top + 6.0,
-                                        layout.warning.right - 10.0,
-                                        layout.warning.bottom - 6.0,
-                                    ),
-                                    12.5,
-                                    colors.danger,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            }
-                            if let Some(last) = state.result.borrow().get(view.mode) {
-                                let count_key = if last.mode == ScanMode::Rejuvenate {
-                                    "summary.rejuv_category_counts"
-                                } else {
-                                    "summary.category_counts"
-                                };
-                                let mut top = layout.summary.top;
-                                for (idx, summary) in last.summaries.iter().enumerate() {
-                                    if idx > 0 {
-                                        drawing::line(
-                                            target,
-                                            point_f(layout.summary.left, top - half_px),
-                                            point_f(layout.summary.right, top - half_px),
-                                            colors.line,
-                                            px,
-                                        );
-                                    }
-                                    drawing::text(
+                                    drawing::text_single_line(
                                         state,
                                         target,
-                                        &i18n::tr(state, &format!("category.{}", summary.id)),
-                                        rect_f(
-                                            layout.summary.left,
-                                            top + 4.0,
-                                            layout.summary.right,
-                                            top + 26.0,
-                                        ),
+                                        &hint_text,
+                                        layout.action_hint,
+                                        12.0,
+                                        hint_color,
+                                        Alignment::Leading,
+                                        DEFAULT_FONT,
+                                    );
+                                }
+                                Phase::Running | Phase::Stopping => {
+                                    let heading = if view.phase == Phase::Stopping {
+                                        i18n::tr(state, "scan.stage.finishing")
+                                    } else if view.category.is_empty() {
+                                        stage_label(state, view.stage)
+                                    } else {
+                                        i18n::tr_with(
+                                            state,
+                                            "scan.running_category",
+                                            vec![arg(&view.category)],
+                                        )
+                                    };
+                                    drawing::text_single_line_semibold(
+                                        state,
+                                        target,
+                                        &heading,
+                                        layout.header_left,
                                         14.0,
                                         colors.text,
                                         Alignment::Leading,
                                         DEFAULT_FONT,
                                     );
-                                    drawing::text(
+                                    if view.planned_categories > 0 {
+                                        let ratio = format!(
+                                            "{} / {}",
+                                            view.completed_categories.min(view.planned_categories),
+                                            view.planned_categories
+                                        );
+                                        drawing::text_tabular(
+                                            state,
+                                            target,
+                                            &ratio,
+                                            layout.header_right,
+                                            12.5,
+                                            colors.muted,
+                                            Alignment::Trailing,
+                                            Weight::Normal,
+                                        );
+                                    }
+
+                                    let box_r = layout.content_box;
+                                    drawing::fill(target, box_r, colors.sub, radius::CONTAINER);
+                                    let count_text = i18n::tr_with(
+                                        state,
+                                        "scan.item_unit",
+                                        vec![arg(format_count(view.category_count))],
+                                    );
+                                    drawing::text_tabular(
                                         state,
                                         target,
-                                        &i18n::tr_with(
-                                            state,
-                                            count_key,
-                                            vec![arg(summary.owned), arg(summary.count)],
-                                        ),
+                                        &count_text,
                                         rect_f(
-                                            layout.summary.left,
-                                            top + 26.0,
-                                            layout.summary.right,
-                                            top + 46.0,
+                                            box_r.left + 16.0,
+                                            box_r.top + 14.0,
+                                            box_r.right - 96.0,
+                                            box_r.top + 44.0,
+                                        ),
+                                        20.0,
+                                        colors.text,
+                                        Alignment::Leading,
+                                        Weight::SemiBold,
+                                    );
+                                    let elapsed_text = format_elapsed(state, view.elapsed);
+                                    drawing::text_tabular(
+                                        state,
+                                        target,
+                                        &elapsed_text,
+                                        rect_f(
+                                            box_r.right - 96.0,
+                                            box_r.top + 16.0,
+                                            box_r.right - 16.0,
+                                            box_r.top + 42.0,
                                         ),
                                         12.5,
                                         colors.muted,
+                                        Alignment::Trailing,
+                                        Weight::Normal,
+                                    );
+
+                                    let track = rect_f(
+                                        box_r.left + 16.0,
+                                        box_r.bottom - 20.0,
+                                        box_r.right - 16.0,
+                                        box_r.bottom - 16.0,
+                                    );
+                                    let track_radius = (track.bottom - track.top) * 0.5;
+                                    drawing::fill(target, track, colors.tab_active, track_radius);
+                                    let frac = if view.planned_categories > 0 {
+                                        (view.completed_categories as f32
+                                            / view.planned_categories as f32)
+                                            .clamp(0.04, 1.0)
+                                    } else {
+                                        0.12
+                                    };
+                                    let fill_w = ((track.right - track.left) * frac).max(8.0);
+                                    drawing::fill(
+                                        target,
+                                        rect_f(
+                                            track.left,
+                                            track.top,
+                                            track.left + fill_w,
+                                            track.bottom,
+                                        ),
+                                        colors.accent,
+                                        track_radius,
+                                    );
+
+                                    let stop_hint = if view.hotkey_available {
+                                        i18n::tr_with(
+                                            state,
+                                            "scan.overlay_stop",
+                                            vec![arg(&view.stop_key_label)],
+                                        )
+                                    } else {
+                                        i18n::tr(state, "scan.overlay_switch_stop")
+                                    };
+                                    drawing::text_single_line(
+                                        state,
+                                        target,
+                                        &stop_hint,
+                                        layout.action_hint,
+                                        12.0,
+                                        colors.subtle,
                                         Alignment::Leading,
                                         DEFAULT_FONT,
                                     );
-                                    top += 52.0;
+                                }
+                                Phase::Completed if view.has_success => {
+                                    let elapsed_text = format_elapsed(
+                                        state,
+                                        view.completed_seconds.round() as i64,
+                                    );
+                                    let top_meta = i18n::tr_with(
+                                        state,
+                                        "summary.total_elapsed",
+                                        vec![arg(format_count(view.total)), arg(elapsed_text)],
+                                    );
+                                    drawing::text_tabular(
+                                        state,
+                                        target,
+                                        &top_meta,
+                                        layout.header_left,
+                                        12.5,
+                                        colors.muted,
+                                        Alignment::Leading,
+                                        Weight::Normal,
+                                    );
+
+                                    let (first_label, second_label) = match view.result_mode {
+                                        ScanMode::Rejuvenate => (
+                                            i18n::tr(state, "summary.glowed_up"),
+                                            i18n::tr(state, "summary.not_glowed_up"),
+                                        ),
+                                        _ => (
+                                            i18n::tr(state, "summary.owned"),
+                                            i18n::tr(state, "summary.unowned"),
+                                        ),
+                                    };
+                                    let owned_val = format_count(view.owned);
+                                    let rest_val = format_count((view.total - view.owned).max(0));
+                                    draw_metric_card(
+                                        state,
+                                        target,
+                                        layout.metric_left,
+                                        &first_label,
+                                        &owned_val,
+                                        false,
+                                        &colors,
+                                    );
+                                    draw_metric_card(
+                                        state,
+                                        target,
+                                        layout.metric_right,
+                                        &second_label,
+                                        &rest_val,
+                                        true,
+                                        &colors,
+                                    );
+
+                                    if !view.warning.is_empty() {
+                                        drawing::fill(
+                                            target,
+                                            layout.warning_strip,
+                                            colors.warn_bg,
+                                            radius::CONTAINER,
+                                        );
+                                        let rect = layout.warning_text;
+                                        if let Some((text, _)) = drawing::wrapped_text_layout(
+                                            state,
+                                            &view.warning,
+                                            rect.right - rect.left,
+                                            WARNING_FONT_SIZE,
+                                        ) && let Ok(brush) = unsafe {
+                                            target.CreateSolidColorBrush(&colors.warn_fg, None)
+                                        } {
+                                            unsafe {
+                                                target.DrawTextLayout(
+                                                    point_f(rect.left, rect.top),
+                                                    &text,
+                                                    &brush,
+                                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    draw_prompt_title(
+                                        state,
+                                        target,
+                                        layout.eyebrow,
+                                        "scan.failed",
+                                        &colors,
+                                    );
+                                    draw_failure_card(
+                                        state,
+                                        target,
+                                        layout.content_box,
+                                        &view.message,
+                                        &colors,
+                                    );
                                 }
                             }
                         }
+                        Page::Details => {
+                            draw_island(target, layout.full_island, &colors, px);
 
-                        unsafe {
-                            target.SetTransform(&origin);
-                            target.PopAxisAlignedClip();
-                        }
-
-                        // Subtle inner boundary hairlines & rounded thumb when list overflows.
-                        if max_scroll > 0.5 {
-                            if scroll_y > 0.5 {
-                                drawing::line(
-                                    target,
-                                    point_f(layout.card.left + 16.0, vp.top + half_px),
-                                    point_f(layout.card.right - 16.0, vp.top + half_px),
-                                    colors.line,
-                                    px,
-                                );
-                            }
-                            if scroll_y < max_scroll - 0.5 {
-                                drawing::line(
-                                    target,
-                                    point_f(layout.card.left + 16.0, vp.bottom - half_px),
-                                    point_f(layout.card.right - 16.0, vp.bottom - half_px),
-                                    colors.line,
-                                    px,
-                                );
-                            }
-                            let vp_h = (vp.bottom - vp.top).max(1.0);
-                            let total_h = (layout.content_height - layout.content_top).max(vp_h);
-                            let thumb_h = (vp_h * vp_h / total_h).clamp(24.0, vp_h);
-                            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
-                            let thumb_top = vp.top + frac * (vp_h - thumb_h);
-                            let thumb_r = layout.card.right - 8.0;
-                            let thumb_l = thumb_r - 4.0;
-                            drawing::fill(
-                                target,
-                                rect_f(thumb_l, thumb_top, thumb_r, thumb_top + thumb_h),
-                                colors.scrollbar,
-                                2.0,
+                            let pct = if view.total > 0 {
+                                ((view.owned as f64 / view.total as f64) * 100.0).round() as i32
+                            } else {
+                                0
+                            };
+                            let meta = format!(
+                                "{} / {} · {}%",
+                                format_count(view.owned),
+                                format_count(view.total),
+                                pct
                             );
-                        }
-
-                        if !view.notice.is_empty() {
-                            drawing::fill(target, layout.notice, colors.soft, 8.0);
-                            drawing::outline(target, layout.notice, colors.line, 8.0, px);
-                            drawing::text(
+                            drawing::text_tabular(
                                 state,
                                 target,
-                                &view.notice,
-                                rect_f(
-                                    layout.notice.left + 12.0,
-                                    layout.notice.top + 4.0,
-                                    layout.notice.right - 12.0,
-                                    layout.notice.bottom - 4.0,
-                                ),
-                                13.0,
-                                colors.text,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                        }
-                    } else {
-                        let clip_rect = rect_f(0.0, HEADER_BOTTOM, width, layout.body_bottom);
-                        let scrolled = Matrix3x2::translation(origin.m31, origin.m32 - scroll_y);
-                        unsafe {
-                            target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
-                            target.SetTransform(&scrolled);
-                        }
-
-                        drawing::fill(target, layout.card, colors.card, 8.0);
-                        if layout.mode_track.bottom > layout.mode_track.top {
-                            let tr = rect_f(
-                                layout.mode_track.left + half_px,
-                                layout.mode_track.top + half_px,
-                                layout.mode_track.right - half_px,
-                                layout.mode_track.bottom - half_px,
-                            );
-                            drawing::fill(target, tr, colors.track, 7.0);
-                            drawing::outline(target, tr, colors.line, 7.0, px);
-                        }
-                        if layout.divider_y > 0.0 {
-                            drawing::line(
-                                target,
-                                point_f(layout.card.left + 24.0, layout.divider_y),
-                                point_f(layout.card.right - 24.0, layout.divider_y),
-                                colors.line,
-                                px,
-                            );
-                        }
-
-                        if view.page == Page::Settings {
-                            drawing::text_semibold(
-                                state,
-                                target,
-                                &i18n::tr(state, "settings.heading"),
-                                layout.heading,
-                                16.0,
-                                colors.text,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                            if !view.hotkey_available {
-                                drawing::text(
-                                    state,
-                                    target,
-                                    &i18n::tr(state, "settings.hotkey_unavailable"),
-                                    layout.hotkey_status,
-                                    13.0,
-                                    colors.danger,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
-                            }
-                        } else if view.phase == Phase::Completed && view.has_success {
-                            let has_warning = !view.warning.is_empty();
-                            drawing::text_semibold(
-                                state,
-                                target,
-                                &i18n::tr(
-                                    state,
-                                    if has_warning {
-                                        "scan.completed_warning"
-                                    } else {
-                                        "scan.completed"
-                                    },
-                                ),
-                                layout.heading,
-                                16.0,
-                                if has_warning {
-                                    colors.danger
-                                } else {
-                                    colors.text
-                                },
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                            drawing::text(
-                                state,
-                                target,
-                                &i18n::tr_with(
-                                    state,
-                                    "summary.elapsed",
-                                    vec![arg(format!("{:.1}", view.completed_seconds))],
-                                ),
-                                layout.elapsed,
-                                13.0,
+                                &meta,
+                                layout.subpage_meta,
+                                12.0,
                                 colors.muted,
                                 Alignment::Trailing,
-                                DEFAULT_FONT,
+                                Weight::Normal,
                             );
-                            let (first_label, first_val, second_label, second_val, bottom_text) =
-                                match view.result_mode {
-                                    ScanMode::Compendium => (
-                                        i18n::tr(state, "summary.owned"),
-                                        format_count(view.owned),
-                                        i18n::tr(state, "summary.unowned"),
-                                        format_count(view.total - view.owned),
-                                        i18n::tr_with(
-                                            state,
-                                            "summary.total",
-                                            vec![arg(format_count(view.total))],
-                                        ),
-                                    ),
-                                    ScanMode::Sketches => (
-                                        i18n::tr(state, "summary.sketches_owned"),
-                                        format_count(view.owned),
-                                        i18n::tr(state, "summary.unowned"),
-                                        format_count((view.total - view.owned).max(0)),
-                                        i18n::tr_with(
-                                            state,
-                                            "summary.total",
-                                            vec![arg(format_count(view.total))],
-                                        ),
-                                    ),
-                                    ScanMode::Rejuvenate => (
-                                        i18n::tr(state, "summary.rejuv_scanned"),
-                                        format_count(view.total),
-                                        i18n::tr(state, "summary.rejuv_refreshed"),
-                                        format_count(view.owned),
-                                        i18n::tr_with(
-                                            state,
-                                            "summary.rejuv_categories",
-                                            vec![arg(view.summary_count)],
-                                        ),
-                                    ),
-                                };
-                            draw_metrics(
-                                state,
-                                target,
-                                layout.metrics,
-                                &first_label,
-                                &first_val,
-                                &second_label,
-                                &second_val,
-                                &colors,
-                                if has_warning { 28.0 } else { 30.0 },
-                            );
-                            if has_warning {
-                                drawing::fill(target, layout.warning, colors.soft, 6.0);
-                                drawing::outline(target, layout.warning, colors.danger, 6.0, px);
-                                let banner_text = if view.warning_summary.is_empty() {
-                                    &view.warning
-                                } else {
-                                    &view.warning_summary
-                                };
-                                drawing::text(
-                                    state,
-                                    target,
-                                    banner_text,
-                                    rect_f(
-                                        layout.warning.left + 10.0,
-                                        layout.warning.top + 6.0,
-                                        layout.warning.right - 10.0,
-                                        layout.warning.bottom - 6.0,
-                                    ),
-                                    12.5,
-                                    colors.danger,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
-                                );
+
+                            let vp = layout.scroll_viewport;
+                            let scrolled =
+                                Matrix3x2::translation(origin.m31, origin.m32 - scroll_y);
+                            unsafe {
+                                target.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_ALIASED);
+                                target.SetTransform(&scrolled);
                             }
-                            let action_desc = if has_warning {
-                                i18n::tr(state, "scan.completed_warning_hint")
-                            } else {
-                                bottom_text
-                            };
-                            drawing::text(
-                                state,
-                                target,
-                                &action_desc,
-                                layout.action_description,
-                                13.0,
-                                if has_warning {
-                                    colors.danger
-                                } else {
-                                    colors.muted
-                                },
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                        } else if matches!(view.phase, Phase::Running | Phase::Stopping) {
-                            drawing::text_semibold(
-                                state,
-                                target,
-                                &i18n::tr(
-                                    state,
-                                    if view.phase == Phase::Stopping {
-                                        "scan.stopping"
-                                    } else {
-                                        "scan.running"
-                                    },
-                                ),
-                                layout.heading,
-                                16.0,
-                                colors.text,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                            let category = if view.phase == Phase::Stopping {
-                                i18n::tr(state, "scan.finishing")
-                            } else if view.category.is_empty() {
-                                if view.stage == Stage::DownloadingCatalog {
-                                    i18n::tr(state, "scan.stage.downloading_catalog")
-                                } else {
-                                    i18n::tr(state, "scan.preparing")
-                                }
-                            } else {
-                                view.category.clone()
-                            };
-                            drawing::text(
-                                state,
-                                target,
-                                &category,
-                                layout.description,
-                                14.0,
-                                colors.muted,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                            let elapsed = view.elapsed;
-                            draw_metrics(
-                                state,
-                                target,
-                                layout.metrics,
-                                &i18n::tr(state, "scan.items_read"),
-                                &i18n::tr_with(
-                                    state,
-                                    "scan.item_count",
-                                    vec![arg(view.category_count)],
-                                ),
-                                &i18n::tr(state, "scan.elapsed"),
-                                &format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
-                                &colors,
-                                22.0,
-                            );
-                            if view.phase == Phase::Running {
-                                let hint = if view.hotkey_available {
-                                    i18n::tr_with(
+
+                            if let Some(last) = state.result.borrow().get(view.mode) {
+                                let col_gap = 8.0;
+                                let row_gap = 8.0;
+                                let cell_h = 46.0;
+                                let total_w = (layout.details_grid_right - vp.left).max(120.0);
+                                let col_w = ((total_w - col_gap) * 0.5).floor();
+
+                                for (idx, summary) in last.summaries.iter().enumerate() {
+                                    let row = idx / 2;
+                                    let col = idx % 2;
+                                    let x = vp.left + col as f32 * (col_w + col_gap);
+                                    let y = vp.top + row as f32 * (cell_h + row_gap);
+                                    let cell = rect_f(x, y, x + col_w, y + cell_h);
+
+                                    drawing::fill(target, cell, colors.sub, radius::CONTROL);
+                                    drawing::text_single_line(
                                         state,
-                                        "scan.stop_hint",
-                                        vec![arg(&view.stop_key_label)],
-                                    )
-                                } else {
-                                    i18n::tr(state, "scan.switch_window_hint")
-                                };
-                                drawing::text(
-                                    state,
+                                        target,
+                                        &i18n::tr(state, &format!("category.{}", summary.id)),
+                                        rect_f(
+                                            cell.left + 12.0,
+                                            cell.top + 8.0,
+                                            cell.right - 74.0,
+                                            cell.top + 26.0,
+                                        ),
+                                        12.5,
+                                        colors.text,
+                                        Alignment::Leading,
+                                        DEFAULT_FONT,
+                                    );
+                                    let counts = format!("{}/{}", summary.owned, summary.count);
+                                    drawing::text_tabular(
+                                        state,
+                                        target,
+                                        &counts,
+                                        rect_f(
+                                            cell.right - 72.0,
+                                            cell.top + 8.0,
+                                            cell.right - 12.0,
+                                            cell.top + 26.0,
+                                        ),
+                                        11.5,
+                                        colors.muted,
+                                        Alignment::Trailing,
+                                        Weight::Normal,
+                                    );
+
+                                    let bar = rect_f(
+                                        cell.left + 12.0,
+                                        cell.bottom - 11.0,
+                                        cell.right - 12.0,
+                                        cell.bottom - 8.0,
+                                    );
+                                    let bar_radius = (bar.bottom - bar.top) * 0.5;
+                                    drawing::fill(target, bar, colors.tab_active, bar_radius);
+                                    if summary.count > 0 && summary.owned > 0 {
+                                        let frac = (summary.owned as f32 / summary.count as f32)
+                                            .clamp(0.0, 1.0);
+                                        let fw = ((bar.right - bar.left) * frac).max(3.0);
+                                        drawing::fill(
+                                            target,
+                                            rect_f(bar.left, bar.top, bar.left + fw, bar.bottom),
+                                            colors.accent,
+                                            bar_radius,
+                                        );
+                                    }
+                                }
+                            }
+
+                            unsafe {
+                                target.SetTransform(&origin);
+                                target.PopAxisAlignedClip();
+                            }
+
+                            let max_scroll = layout.max_scroll();
+                            if max_scroll > 0.5 {
+                                let vp_h = (vp.bottom - vp.top).max(1.0);
+                                let total_h =
+                                    (layout.content_height - layout.content_top).max(vp_h);
+                                let thumb_h = (vp_h * vp_h / total_h).clamp(24.0, vp_h);
+                                let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+                                let thumb_top = vp.top + frac * (vp_h - thumb_h);
+                                let thumb_r = vp.right;
+                                let thumb_l = thumb_r - 4.0;
+                                drawing::fill(
                                     target,
-                                    &hint,
-                                    layout.action_description,
-                                    13.0,
-                                    colors.muted,
-                                    Alignment::Leading,
-                                    DEFAULT_FONT,
+                                    rect_f(thumb_l, thumb_top, thumb_r, thumb_top + thumb_h),
+                                    colors.scrollbar,
+                                    (thumb_r - thumb_l) * 0.5,
                                 );
                             }
-                        } else if view.phase == Phase::Ready {
-                            let (heading_key, instr_key, note_key) = match view.mode {
-                                ScanMode::Compendium => ("scan.heading", "scan.instructions", None),
-                                ScanMode::Sketches => (
-                                    "scan.heading.sketches",
-                                    "scan.instructions.sketches",
-                                    Some("scan.note.sketches"),
-                                ),
-                                ScanMode::Rejuvenate => (
-                                    "scan.heading.rejuvenate",
-                                    "scan.instructions.rejuvenate",
-                                    None,
-                                ),
-                            };
-                            drawing::text_semibold(
+                        }
+                        Page::Settings => {
+                            draw_island(target, layout.full_island, &colors, px);
+
+                            let version_text = format!("v{}", env!("COUNTING_MOMO_VERSION"));
+                            drawing::text_tabular(
                                 state,
                                 target,
-                                &i18n::tr(state, heading_key),
-                                layout.heading,
-                                16.0,
-                                colors.text,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
+                                &version_text,
+                                layout.subpage_meta,
+                                12.0,
+                                colors.subtle,
+                                Alignment::Trailing,
+                                Weight::Normal,
                             );
-                            drawing::text(
-                                state,
-                                target,
-                                &i18n::tr(state, instr_key),
-                                layout.description,
-                                14.0,
-                                colors.muted,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                            if let Some(key) = note_key {
-                                drawing::text(
+
+                            let labels = [
+                                "settings.theme",
+                                "settings.language",
+                                "settings.stop_key",
+                                "settings.diag_log",
+                                "settings.catalog",
+                            ];
+                            for (row, key) in layout.settings_rows.iter().zip(labels) {
+                                drawing::fill(target, *row, colors.sub, radius::CONTROL);
+                                drawing::text_single_line(
                                     state,
                                     target,
                                     &i18n::tr(state, key),
-                                    layout.description_note,
+                                    rect_f(row.left + 14.0, row.top, row.left + 180.0, row.bottom),
                                     13.0,
-                                    colors.muted,
+                                    colors.text,
                                     Alignment::Leading,
                                     DEFAULT_FONT,
                                 );
                             }
-                            drawing::text(
-                                state,
-                                target,
-                                &i18n::tr(
-                                    state,
-                                    if view.game_running {
-                                        "scan.game_running"
-                                    } else {
-                                        "scan.start_game"
-                                    },
-                                ),
-                                layout.action_description,
-                                13.0,
-                                colors.muted,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                        } else {
-                            drawing::text_semibold(
-                                state,
-                                target,
-                                &i18n::tr(
-                                    state,
-                                    if view.phase == Phase::Stopped {
-                                        "scan.stopped"
-                                    } else {
-                                        "scan.failed"
-                                    },
-                                ),
-                                layout.heading,
-                                16.0,
-                                colors.text,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                            drawing::text(
-                                state,
-                                target,
-                                &view.message,
-                                layout.description,
-                                14.0,
-                                colors.danger,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
-                        }
 
-                        unsafe { target.SetTransform(&origin) };
-                        if !view.notice.is_empty() {
-                            drawing::fill(target, layout.notice, colors.soft, 8.0);
-                            drawing::outline(target, layout.notice, colors.line, 8.0, px);
-                            drawing::text(
-                                state,
-                                target,
-                                &view.notice,
-                                rect_f(
-                                    layout.notice.left + 12.0,
-                                    layout.notice.top + 4.0,
-                                    layout.notice.right - 12.0,
-                                    layout.notice.bottom - 4.0,
-                                ),
-                                13.0,
-                                colors.text,
-                                Alignment::Leading,
-                                DEFAULT_FONT,
-                            );
+                            // Stop key conflict warning inline.
+                            if layout.stop_key_warn.right > layout.stop_key_warn.left {
+                                drawing::text_single_line(
+                                    state,
+                                    target,
+                                    &i18n::tr_with(
+                                        state,
+                                        "settings.hotkey_unavailable",
+                                        vec![arg(&view.stop_key_label)],
+                                    ),
+                                    layout.stop_key_warn,
+                                    12.0,
+                                    colors.danger_fg,
+                                    Alignment::Trailing,
+                                    DEFAULT_FONT,
+                                );
+                            }
+
+                            // Catalog version / status inline note.
+                            if !view.catalog_status_note.is_empty() {
+                                let note_color = if view.exe_update_required.is_some()
+                                    || matches!(
+                                        view.catalog_status,
+                                        CatalogStatus::Missing
+                                            | CatalogStatus::Invalid
+                                            | CatalogStatus::CatalogTooOld { .. }
+                                    ) {
+                                    colors.warn_fg
+                                } else {
+                                    colors.muted
+                                };
+                                drawing::text_single_line(
+                                    state,
+                                    target,
+                                    &view.catalog_status_note,
+                                    layout.catalog_note,
+                                    12.0,
+                                    note_color,
+                                    Alignment::Trailing,
+                                    DEFAULT_FONT,
+                                );
+                            }
                         }
-                        unsafe { target.PopAxisAlignedClip() };
                     }
 
-                    if view.page == Page::Main
-                        && (!view.hotkey_available || view.phase == Phase::Ready)
-                    {
-                        let footer_text = if view.hotkey_available {
-                            i18n::tr(state, "scan.footer")
-                        } else {
-                            view.hotkey_warning.clone()
-                        };
-                        drawing::text(
+                    if !view.notice.is_empty() {
+                        drawing::fill(target, layout.notice, colors.tab_active, radius::CONTAINER);
+                        drawing::text_single_line(
                             state,
                             target,
-                            &footer_text,
-                            layout.footer,
-                            13.0,
-                            if view.hotkey_available {
-                                colors.muted
-                            } else {
-                                colors.danger
-                            },
+                            &view.notice,
+                            rect_f(
+                                layout.notice.left + 12.0,
+                                layout.notice.top,
+                                layout.notice.right - 12.0,
+                                layout.notice.bottom,
+                            ),
+                            12.0,
+                            colors.text,
                             Alignment::Leading,
                             DEFAULT_FONT,
                         );

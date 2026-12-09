@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual2;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -14,11 +14,35 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_numerics::Vector2;
 
-use crate::core::{AppState, Error, error};
+use crate::core::{AppState, Error, error, with_detail};
 use crate::features::scan::ScanMode;
 use crate::ui::composition::{self, Layer, Node};
-use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, ICON_FONT, point_f, rect_f};
-use crate::ui::theme::{self, Palette};
+use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, point_f, rect_f};
+use crate::ui::theme::{self, Palette, radius};
+
+// 图标取自 Lucide（https://github.com/lucide-icons/lucide，commit e284334），ISC 许可，
+// 版权归 Lucide Icons and Contributors；arrow-left 与 external-link 源自 Feather，MIT 许可，
+// 版权归 Cole Bemis。许可全文见 https://github.com/lucide-icons/lucide/blob/main/LICENSE。
+const SETTINGS_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/settings.svg");
+const BACK_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/arrow-left.svg");
+const EXTERNAL_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/external-link.svg");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Action {
@@ -31,8 +55,10 @@ pub enum Action {
     Details,
     Diagnostic,
     Save,
-    Theme,
+    SetTheme(ThemeChoice),
+    Website,
     Repository,
+    ReportIssue,
     Language,
     Copy,
     View,
@@ -40,6 +66,8 @@ pub enum Action {
     DebugDiagnostics,
     RefreshCatalog,
     OpenReleases,
+    Minimize,
+    Close,
     SelectMode(ScanMode),
 }
 
@@ -47,18 +75,31 @@ pub enum Action {
 pub enum Style {
     Primary,
     Secondary,
-    Segment,
+    NavItem,
+    SegmentItem,
+    TitleUpdate,
+    Close,
+    WarningLink,
     #[default]
-    Quiet,
+    Ghost,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Glyph {
+    #[default]
+    None,
+    Settings,
+    Minimize,
+    Close,
+    Back,
+    External,
+    Chevron,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Accessory {
     #[default]
     None,
-    /// Right-aligned value text (for Settings rows).
-    Value,
-    /// Right-aligned Windows 11 pill toggle switch.
     Switch(bool),
 }
 
@@ -66,16 +107,19 @@ pub enum Accessory {
 pub struct Spec {
     pub action: Action,
     pub label: String,
-    pub subtitle: String,
-    pub value: String,
     pub accessory: Accessory,
     pub bounds: D2D_RECT_F,
     pub clip: D2D_RECT_F,
     pub style: Style,
+    pub glyph: Glyph,
+    pub align: Alignment,
+    pub on_canvas: bool,
     pub enabled: bool,
-    pub icon: String,
     pub focused: bool,
     pub selected: bool,
+    pub accent_text: bool,
+    pub danger_text: bool,
+    pub subtle_text: bool,
 }
 
 #[derive(Default)]
@@ -159,7 +203,7 @@ pub fn animate(app: &AppState, state: &mut State) -> Result<(), Error> {
         let pressed = hovered && state.pressed == btn.spec.action;
 
         let hover_dur = if btn.spec.enabled {
-            if hovered { 0.12 } else { 0.16 }
+            if hovered { 0.10 } else { 0.14 }
         } else {
             0.0
         };
@@ -183,17 +227,12 @@ pub fn animate(app: &AppState, state: &mut State) -> Result<(), Error> {
         )?;
 
         let soften_ink = pressed
-            && matches!(btn.spec.style, Style::Secondary | Style::Primary)
+            && matches!(
+                btn.spec.style,
+                Style::Primary | Style::TitleUpdate | Style::Secondary
+            )
             && !high_contrast;
-        let ink_opacity = if soften_ink {
-            if btn.spec.style == Style::Primary {
-                0.80
-            } else {
-                0.85
-            }
-        } else {
-            1.0
-        };
+        let ink_opacity = if soften_ink { 0.85 } else { 1.0 };
         let ink_dur = if soften_ink || !btn.spec.enabled || high_contrast {
             0.0
         } else {
@@ -202,6 +241,44 @@ pub fn animate(app: &AppState, state: &mut State) -> Result<(), Error> {
         composition::opacity(app, &mut btn.ink.node, ink_opacity, ink_dur)?;
     }
     Ok(())
+}
+
+const EXTERNAL_ICON_SIZE: f32 = 14.0;
+const EXTERNAL_LINK_GAP: f32 = 6.0;
+const EXTERNAL_LINK_PAD: f32 = 8.0;
+const TEXT_BUTTON_PAD: f32 = 10.0;
+
+fn label_font_size(style: Style) -> f32 {
+    match style {
+        Style::Primary | Style::NavItem => 13.0,
+        Style::TitleUpdate | Style::SegmentItem | Style::WarningLink => 11.5,
+        Style::Secondary | Style::Ghost => 12.5,
+        Style::Close => 12.0,
+    }
+}
+
+pub fn text_button_width(app: &AppState, label: &str, style: Style) -> f32 {
+    drawing::single_line_width(app, label, label_font_size(style)).unwrap_or_default()
+        + 2.0 * TEXT_BUTTON_PAD
+}
+
+fn external_font_size(style: Style) -> f32 {
+    if style == Style::WarningLink {
+        11.5
+    } else {
+        12.0
+    }
+}
+
+fn external_label_width(app: &AppState, label: &str, style: Style) -> f32 {
+    drawing::single_line_width(app, label, external_font_size(style)).unwrap_or_default()
+}
+
+pub fn external_link_width(app: &AppState, label: &str, style: Style) -> f32 {
+    external_label_width(app, label, style)
+        + EXTERNAL_LINK_GAP
+        + EXTERNAL_ICON_SIZE
+        + 2.0 * EXTERNAL_LINK_PAD
 }
 
 fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) -> Result<(), Error> {
@@ -217,95 +294,120 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
     let width = pixel_width as f32 * px;
     let height = pixel_height as f32 * px;
 
-    let primary = spec.style == Style::Primary;
-    let secondary = spec.style == Style::Secondary;
-    let segment = spec.style == Style::Segment;
-    let mut normal = if primary {
-        colors.accent
-    } else if segment {
-        if spec.selected {
-            if colors.dark {
-                colors.secondary
+    let transparent = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    let white = D2D1_COLOR_F {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+
+    let radius = match spec.style {
+        Style::Primary => radius::CONTAINER,
+        _ => radius::CONTROL,
+    };
+
+    let (normal, hover_fill, pressed_fill, mut foreground) = match spec.style {
+        Style::Primary | Style::TitleUpdate => {
+            if spec.enabled {
+                (
+                    colors.accent,
+                    colors.accent_hover,
+                    colors.accent_pressed,
+                    colors.accent_text,
+                )
             } else {
-                colors.card
+                (colors.sub, transparent, transparent, colors.subtle)
             }
-        } else {
-            let mut c = colors.soft;
-            c.a = 0.0;
-            c
         }
-    } else if secondary {
-        colors.secondary
-    } else {
-        colors.soft
-    };
-    let mut foreground = if primary {
-        colors.accent_text
-    } else if segment {
-        if spec.selected || colors.high_contrast {
-            colors.text
-        } else {
-            colors.muted
+        Style::Secondary => {
+            if spec.enabled {
+                (
+                    colors.tab_active,
+                    colors.hover_canvas,
+                    colors.pressed,
+                    colors.text,
+                )
+            } else {
+                (colors.sub, transparent, transparent, colors.subtle)
+            }
         }
-    } else if secondary {
-        colors.secondary_text
-    } else {
-        colors.text
+        Style::NavItem => {
+            let fg = if spec.selected {
+                if colors.high_contrast {
+                    colors.accent_text
+                } else {
+                    colors.text
+                }
+            } else {
+                colors.muted
+            };
+            if spec.selected {
+                (colors.tab_active, transparent, colors.pressed, fg)
+            } else {
+                (transparent, colors.hover_island, colors.pressed, fg)
+            }
+        }
+        Style::SegmentItem => {
+            if spec.selected {
+                let fg = if colors.high_contrast {
+                    colors.accent_text
+                } else {
+                    colors.text
+                };
+                (colors.segment_selected, transparent, transparent, fg)
+            } else {
+                (
+                    transparent,
+                    colors.hover_canvas,
+                    colors.pressed,
+                    colors.muted,
+                )
+            }
+        }
+        Style::Close => (
+            transparent,
+            colors.close_hover,
+            colors.close_pressed,
+            colors.muted,
+        ),
+        Style::WarningLink => (
+            transparent,
+            colors.hover_canvas,
+            colors.pressed,
+            colors.warn_fg,
+        ),
+        Style::Ghost => {
+            let h = if spec.on_canvas {
+                colors.hover_canvas
+            } else {
+                colors.hover_island
+            };
+            let fg = if !spec.enabled {
+                colors.subtle
+            } else if spec.subtle_text {
+                colors.muted
+            } else {
+                colors.text
+            };
+            (transparent, h, colors.pressed, fg)
+        }
     };
-    if !spec.enabled {
-        normal = if colors.high_contrast {
-            colors.soft
-        } else {
-            colors.line
-        };
-        foreground = colors.muted;
-    }
-    if spec.style == Style::Quiet {
-        normal.a = 0.0;
+
+    if spec.danger_text {
+        foreground = colors.danger_fg;
+    } else if spec.accent_text && !colors.high_contrast {
+        foreground = colors.accent;
     }
 
-    let hover_fill = if primary {
-        colors.accent_hover
-    } else if segment {
-        if spec.selected {
-            normal
-        } else {
-            colors.soft_hover
-        }
-    } else if secondary {
-        colors.secondary_hover
-    } else {
-        colors.soft_hover
-    };
-    let pressed_fill = if primary {
-        colors.accent_pressed
-    } else if segment {
-        if spec.selected {
-            colors.secondary_pressed
-        } else {
-            colors.soft_pressed
-        }
-    } else if secondary {
-        colors.secondary_pressed
-    } else {
-        colors.soft_pressed
-    };
-
-    let fills = [normal, hover_fill, pressed_fill];
-    // Snap 1-physical-pixel border inset to exact half-pixel so edges stay razor-sharp at every DPI.
+    let bounds = rect_f(0.0, 0.0, width, height);
     let half_px = 0.5 * px;
-    let background_bounds = if secondary || segment {
-        rect_f(half_px, half_px, width - half_px, height - half_px)
-    } else {
-        rect_f(px, px, width - px, height - px)
-    };
-    let radius = if primary {
-        7.0
-    } else if secondary {
-        6.0
-    } else {
-        5.0
-    };
+    let close_style = spec.style == Style::Close;
 
     composition::draw(
         app,
@@ -314,7 +416,12 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         pixel_height,
         dpi,
         |target, _| {
-            drawing::fill(target, background_bounds, fills[0], radius);
+            if normal.a > 0.0 {
+                drawing::fill(target, bounds, normal, radius);
+            }
+            if close_style {
+                drawing::close_glyph(target, bounds, foreground, px);
+            }
         },
     )?;
     composition::draw(
@@ -324,7 +431,12 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         pixel_height,
         dpi,
         |target, _| {
-            drawing::fill(target, background_bounds, fills[1], radius);
+            if hover_fill.a > 0.0 {
+                drawing::fill(target, bounds, hover_fill, radius);
+            }
+            if close_style {
+                drawing::close_glyph(target, bounds, white, px);
+            }
         },
     )?;
     composition::draw(
@@ -334,10 +446,16 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         pixel_height,
         dpi,
         |target, _| {
-            drawing::fill(target, background_bounds, fills[2], radius);
+            if pressed_fill.a > 0.0 {
+                drawing::fill(target, bounds, pressed_fill, radius);
+            }
+            if close_style {
+                drawing::close_glyph(target, bounds, white, px);
+            }
         },
     )?;
 
+    let mut svg_result = Ok(());
     composition::draw(
         app,
         &mut btn.ink,
@@ -346,95 +464,45 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         dpi,
         |target, _| {
             if spec.focused {
-                let inset = 2.0 * px;
+                let inset = 1.5 * px;
                 drawing::outline(
                     target,
                     rect_f(inset, inset, width - inset, height - inset),
                     colors.text,
-                    (radius - 1.0).max(2.0),
-                    2.0 * px,
+                    (radius - inset).max(0.0),
+                    1.5 * px,
+                );
+            } else if colors.high_contrast
+                && matches!(
+                    spec.style,
+                    Style::Secondary | Style::Primary | Style::TitleUpdate
+                )
+            {
+                drawing::outline(
+                    target,
+                    rect_f(half_px, half_px, width - half_px, height - half_px),
+                    colors.text,
+                    (radius - half_px).max(0.0),
+                    px,
                 );
             }
-            if secondary {
-                let border = if spec.selected && spec.enabled {
-                    colors.selected_border
-                } else if spec.enabled || colors.high_contrast {
-                    colors.secondary_border
-                } else {
-                    colors.line
-                };
-                drawing::outline(target, background_bounds, border, radius, px);
-            } else if segment && spec.selected {
-                let border = if colors.high_contrast {
-                    colors.accent
-                } else if colors.dark {
-                    colors.line
-                } else {
-                    colors.secondary_border
-                };
-                drawing::outline(target, background_bounds, border, radius, px);
-                if !colors.high_contrast {
-                    let bar_w = 24.0f32.min((width - 24.0).max(12.0));
-                    let bar_h = (2.0 * scale).round() * px;
-                    let bar_l = ((width - bar_w) * 0.5 * scale).round() * px;
-                    let bar_b = height - 2.0 * px;
-                    drawing::fill(
-                        target,
-                        rect_f(bar_l, bar_b - bar_h, bar_l + bar_w, bar_b),
-                        colors.accent,
-                        bar_h * 0.5,
-                    );
-                }
+
+            if close_style {
+                return;
             }
 
             if let Accessory::Switch(on) = spec.accessory {
-                let text_right = width - 72.0;
-                if spec.subtitle.is_empty() {
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.label,
-                        rect_f(16.0, 0.0, text_right, height),
-                        14.0,
-                        foreground,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                } else {
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.label,
-                        rect_f(16.0, 6.0, text_right, 28.0),
-                        14.0,
-                        foreground,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.subtitle,
-                        rect_f(16.0, 27.0, text_right, height - 6.0),
-                        12.0,
-                        colors.muted,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                }
-
-                // Windows 11 Fluent 40x20 pill toggle switch.
-                let track_w = 40.0;
-                let track_h = 20.0;
-                let track_r = width - 16.0;
-                let track_l = track_r - track_w;
+                let track_w = 34.0;
+                let track_h = 18.0;
+                let track_l = ((width - track_w) * 0.5 * scale).round() * px;
                 let track_t = ((height - track_h) * 0.5 * scale).round() * px;
+                let track_r = track_l + track_w;
                 let track_rect = rect_f(track_l, track_t, track_r, track_t + track_h);
                 let knob_d = 12.0;
-                let knob_t = track_t + 4.0;
+                let knob_t = track_t + 3.0;
                 if on {
                     drawing::fill(target, track_rect, colors.accent, track_h * 0.5);
-                    let knob_l = track_r - 4.0 - knob_d;
+                    let knob_l = track_r - 3.0 - knob_d;
                     drawing::fill(
                         target,
                         rect_f(knob_l, knob_t, knob_l + knob_d, knob_t + knob_d),
@@ -442,14 +510,8 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                         knob_d * 0.5,
                     );
                 } else {
-                    let outline_rect = rect_f(
-                        track_l + half_px,
-                        track_t + half_px,
-                        track_r - half_px,
-                        track_t + track_h - half_px,
-                    );
-                    drawing::outline(target, outline_rect, colors.muted, track_h * 0.5, px);
-                    let knob_l = track_l + 4.0;
+                    drawing::fill(target, track_rect, colors.tab_active, track_h * 0.5);
+                    let knob_l = track_l + 3.0;
                     drawing::fill(
                         target,
                         rect_f(knob_l, knob_t, knob_l + knob_d, knob_t + knob_d),
@@ -457,146 +519,124 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                         knob_d * 0.5,
                     );
                 }
-            } else if spec.accessory == Accessory::Value {
-                let val_color = if spec.selected && !colors.high_contrast {
-                    colors.accent
-                } else {
-                    colors.muted
-                };
-                if spec.subtitle.is_empty() {
-                    let split = (width * 0.48).round();
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.label,
-                        rect_f(16.0, 0.0, split, height),
-                        14.0,
-                        foreground,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                    if spec.selected {
-                        drawing::text_single_line_semibold(
-                            app,
-                            target,
-                            &spec.value,
-                            rect_f(split, 0.0, width - 16.0, height),
-                            13.5,
-                            val_color,
-                            Alignment::Trailing,
-                            DEFAULT_FONT,
-                        );
-                    } else {
-                        drawing::text_single_line(
-                            app,
-                            target,
-                            &spec.value,
-                            rect_f(split, 0.0, width - 16.0, height),
-                            13.5,
-                            val_color,
-                            Alignment::Trailing,
-                            DEFAULT_FONT,
-                        );
-                    }
-                } else {
-                    let val_w = drawing::measure_text_width(
-                        app,
-                        &spec.value,
-                        13.5,
-                        spec.selected,
-                        DEFAULT_FONT,
-                    );
-                    let text_right = (width - 16.0 - val_w - 14.0).max(width * 0.45);
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.label,
-                        rect_f(16.0, 6.0, text_right, 27.0),
-                        14.0,
-                        foreground,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                    drawing::text_single_line(
-                        app,
-                        target,
-                        &spec.subtitle,
-                        rect_f(16.0, 26.0, text_right, height - 6.0),
-                        12.0,
-                        colors.muted,
-                        Alignment::Leading,
-                        DEFAULT_FONT,
-                    );
-                    if spec.selected {
-                        drawing::text_single_line_semibold(
-                            app,
-                            target,
-                            &spec.value,
-                            rect_f(text_right + 8.0, 0.0, width - 16.0, height),
-                            13.5,
-                            val_color,
-                            Alignment::Trailing,
-                            DEFAULT_FONT,
-                        );
-                    } else {
-                        drawing::text_single_line(
-                            app,
-                            target,
-                            &spec.value,
-                            rect_f(text_right + 8.0, 0.0, width - 16.0, height),
-                            13.5,
-                            val_color,
-                            Alignment::Trailing,
-                            DEFAULT_FONT,
-                        );
-                    }
+                return;
+            }
+
+            match spec.glyph {
+                Glyph::Minimize => {
+                    drawing::minimize_glyph(target, bounds, foreground, px);
                 }
-            } else if !spec.icon.is_empty() {
-                drawing::text(
-                    app,
-                    target,
-                    &spec.icon,
-                    rect_f(10.0, 0.0, 24.0, height),
-                    12.0,
-                    foreground,
-                    Alignment::Center,
-                    ICON_FONT,
-                );
-                drawing::text_single_line(
-                    app,
-                    target,
-                    &spec.label,
-                    rect_f(29.0, 0.0, width - 8.0, height),
-                    13.0,
-                    foreground,
-                    Alignment::Leading,
-                    DEFAULT_FONT,
-                );
-            } else if segment && spec.selected {
-                drawing::text_semibold(
-                    app,
-                    target,
-                    &spec.label,
-                    rect_f(0.0, 0.0, width, height - 2.0),
-                    13.0,
-                    foreground,
-                    Alignment::Center,
-                    DEFAULT_FONT,
-                );
-            } else {
-                drawing::text(
-                    app,
-                    target,
-                    &spec.label,
-                    rect_f(0.0, 0.0, width, height),
-                    if height <= 34.0 { 13.0 } else { 14.0 },
-                    foreground,
-                    Alignment::Center,
-                    DEFAULT_FONT,
-                );
+                Glyph::Settings => {
+                    svg_result = drawing::lucide_glyph(
+                        target,
+                        SETTINGS_ICON,
+                        point_f(width * 0.5, height * 0.5),
+                        16.0,
+                        foreground,
+                    );
+                }
+                Glyph::Back => {
+                    svg_result = drawing::lucide_glyph(
+                        target,
+                        BACK_ICON,
+                        point_f(width * 0.5, height * 0.5),
+                        24.0,
+                        foreground,
+                    );
+                }
+                Glyph::External => {
+                    let (text_l, text_r, icon_x, align) = if spec.align == Alignment::Center {
+                        let label_w = external_label_width(app, &spec.label, spec.style);
+                        let content_w = label_w + EXTERNAL_LINK_GAP + EXTERNAL_ICON_SIZE;
+                        let text_l = (width - content_w) * 0.5;
+                        let text_r = text_l + label_w;
+                        let icon_x = text_r + EXTERNAL_LINK_GAP + EXTERNAL_ICON_SIZE * 0.5;
+                        (text_l, text_r, icon_x, Alignment::Leading)
+                    } else {
+                        let icon_x = width - 10.0;
+                        let text_r = (icon_x - EXTERNAL_ICON_SIZE * 0.5 - 1.0).max(8.0);
+                        let text_l = if spec.align == Alignment::Leading {
+                            10.0
+                        } else {
+                            6.0
+                        };
+                        (text_l, text_r, icon_x, spec.align)
+                    };
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(text_l, 0.0, text_r, height),
+                        external_font_size(spec.style),
+                        foreground,
+                        align,
+                        DEFAULT_FONT,
+                    );
+                    svg_result = drawing::lucide_glyph(
+                        target,
+                        EXTERNAL_ICON,
+                        point_f(icon_x, height * 0.5),
+                        EXTERNAL_ICON_SIZE,
+                        foreground,
+                    );
+                }
+                Glyph::Chevron => {
+                    const FONT_SIZE: f32 = 12.0;
+                    const ICON_WIDTH: f32 = 6.0;
+                    const GAP: f32 = 4.0;
+                    let label_w =
+                        drawing::single_line_width(app, &spec.label, FONT_SIZE).unwrap_or_default();
+                    let text_l = (width - label_w - GAP - ICON_WIDTH) * 0.5;
+                    let text_r = text_l + label_w;
+                    let icon_l = text_r + GAP;
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        rect_f(text_l, 0.0, text_r, height),
+                        FONT_SIZE,
+                        foreground,
+                        Alignment::Leading,
+                        DEFAULT_FONT,
+                    );
+                    drawing::chevron_glyph(
+                        target,
+                        rect_f(icon_l, 0.0, icon_l + ICON_WIDTH, height),
+                        foreground,
+                        px,
+                    );
+                }
+                Glyph::Close => {
+                    drawing::close_glyph(target, bounds, foreground, px);
+                }
+                Glyph::None => {
+                    let font_size = label_font_size(spec.style);
+                    let pad = if spec.align == Alignment::Leading {
+                        TEXT_BUTTON_PAD
+                    } else {
+                        6.0
+                    };
+                    let text_rect = rect_f(pad, 0.0, width - pad, height);
+                    drawing::text_single_line(
+                        app,
+                        target,
+                        &spec.label,
+                        text_rect,
+                        font_size,
+                        foreground,
+                        spec.align,
+                        DEFAULT_FONT,
+                    );
+                }
             }
         },
-    )
+    )?;
+    svg_result.map_err(|err| {
+        with_detail(
+            error("error.unexpected"),
+            format!("Lucide {:?}: {}", spec.glyph, err.message()),
+        )
+    })
 }
 
 /// Query cursor position in logical DIPs if the cursor currently hits `hwnd`.
@@ -637,7 +677,10 @@ pub fn sync(
         if !visible {
             let visual = state.buttons[i].root.visual.as_ref().unwrap();
             if unsafe { parent.RemoveVisual(visual) }.is_err() {
-                return Err(error("error.ui.remove_button_failed"));
+                return Err(with_detail(
+                    error("error.unexpected"),
+                    "RemoveVisual button failed",
+                ));
             }
             state.buttons.remove(i);
         } else {
@@ -673,14 +716,17 @@ pub fn sync(
         let changed = repaint
             || btn.dpi != dpi
             || btn.spec.label != spec.label
-            || btn.spec.subtitle != spec.subtitle
-            || btn.spec.value != spec.value
             || btn.spec.accessory != spec.accessory
             || btn.spec.style != spec.style
+            || btn.spec.glyph != spec.glyph
+            || btn.spec.align != spec.align
+            || btn.spec.on_canvas != spec.on_canvas
             || btn.spec.enabled != spec.enabled
-            || btn.spec.icon != spec.icon
             || btn.spec.focused != spec.focused
             || btn.spec.selected != spec.selected
+            || btn.spec.accent_text != spec.accent_text
+            || btn.spec.danger_text != spec.danger_text
+            || btn.spec.subtle_text != spec.subtle_text
             || ((btn.spec.bounds.right - btn.spec.bounds.left)
                 - (spec.bounds.right - spec.bounds.left))
                 .abs()

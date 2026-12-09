@@ -18,7 +18,7 @@ use windows::core::{PCWSTR, PWSTR, w};
 use serde::Serialize;
 
 use crate::core::i18n;
-use crate::core::{AppState, Error, arg, error, error_with, with_detail};
+use crate::core::{AppState, Error, error, with_detail};
 use crate::features::scan::{self, Outcome, ScanMode};
 use crate::ui::{main_window, status_window};
 use crate::utils::string::{to_utf16, to_wide_os};
@@ -97,7 +97,12 @@ pub fn serialize(data: &ExportData) -> Result<String, Error> {
             clothes,
         }),
     };
-    serialized.map_err(|err| with_detail(error("error.result.serialize_failed"), err.to_string()))
+    serialized.map_err(|err| {
+        with_detail(
+            error("error.unexpected"),
+            format!("serialize export: {err}"),
+        )
+    })
 }
 
 pub fn default_filename(mode: ScanMode) -> &'static str {
@@ -128,7 +133,10 @@ pub fn write(path: &Path, data: &ExportData) -> Result<(), Error> {
     .is_err()
     {
         let code = unsafe { GetLastError().0 };
-        return Err(error_with("error.result.replace_failed", vec![arg(code)]));
+        return Err(with_detail(
+            error("error.storage.write_failed"),
+            format!("MoveFileExW: {code}"),
+        ));
     }
     Ok(())
 }
@@ -208,7 +216,10 @@ pub fn save(state: &AppState) {
         if code.0 != 0 {
             main_window::notify(
                 state,
-                error_with("error.app.save_dialog", vec![arg(code.0)]),
+                with_detail(
+                    error("error.storage.write_failed"),
+                    format!("GetSaveFileNameW: {}", code.0),
+                ),
             );
         }
         return;
@@ -228,7 +239,7 @@ pub fn save(state: &AppState) {
         write(&dest, &last.export)
     };
     if let Err(write_err) = saved {
-        let mut err = error("error.result.save_failed");
+        let mut err = error("error.storage.write_failed");
         err.related.push(write_err);
         main_window::notify(state, err);
     }
