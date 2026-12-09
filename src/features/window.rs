@@ -8,8 +8,8 @@ use windows::Win32::Foundation::{
     GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, IntersectRect,
-    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    ClientToScreen, GetMonitorInfoW, IntersectRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -338,16 +338,9 @@ pub fn prepare(
         thread::sleep(Duration::from_millis(30));
     }
 
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    if !unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
-        return Err(win_op_error("read_monitor"));
-    }
-    let x = monitor.rcMonitor.left + (monitor.rcMonitor.right - monitor.rcMonitor.left - width) / 2;
-    let y = monitor.rcMonitor.top;
+    let work = primary_work_area()?;
+    let x = work.left + (work.right - work.left - width) / 2;
+    let y = work.top;
 
     unsafe { SetLastError(WIN32_ERROR(0)) };
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
@@ -470,27 +463,150 @@ pub fn activate(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
     ))
 }
 
-struct VisibleIntersections {
-    region: RECT,
-    intersections: Vec<RECT>,
+const PAN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn primary_work_area() -> Result<RECT, Error> {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if !unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
+        return Err(win_op_error("read_monitor"));
+    }
+    Ok(monitor.rcWork)
 }
 
-unsafe extern "system" fn enum_monitors_proc(
-    _mon: HMONITOR,
-    _hdc: HDC,
-    screen: *mut RECT,
-    data: LPARAM,
-) -> BOOL {
-    let Some(visible) = (unsafe { (data.0 as *mut VisibleIntersections).as_mut() }) else {
-        return BOOL(0);
-    };
-    let mut overlap = RECT::default();
-    if !screen.is_null()
-        && unsafe { IntersectRect(&mut overlap, &visible.region, screen) }.as_bool()
-    {
-        visible.intersections.push(overlap);
+fn point_in_rect(point: POINT, rect: RECT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn is_screen_point_accessible(hwnd: HWND, screen: POINT, work: RECT) -> bool {
+    if !point_in_rect(screen, work) {
+        return false;
     }
-    BOOL(1)
+    let hit = unsafe { WindowFromPoint(screen) };
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    root == hwnd
+}
+
+/// Compute a new window origin along one axis when `point` falls outside `[work_lo, work_hi)`.
+/// Keeps the axis untouched when already reachable, otherwise centers `point` in the work area
+/// while clamping the window bounds without panicking regardless of `client_len` vs work size.
+fn pan_axis(current_origin: i32, point: i32, client_len: i32, work_lo: i32, work_hi: i32) -> i32 {
+    let screen = current_origin + point;
+    if screen >= work_lo && screen < work_hi {
+        return current_origin;
+    }
+    let work_mid = work_lo + (work_hi - work_lo) / 2;
+    let a = work_lo;
+    let b = work_hi - client_len;
+    (work_mid - point).clamp(a.min(b), a.max(b))
+}
+
+fn move_origin(ctrl: &ScanControl, target: &Target, origin: POINT) -> Result<(), Error> {
+    check(ctrl, target, true)?;
+    if unsafe {
+        SetWindowPos(
+            target.hwnd,
+            None,
+            origin.x,
+            origin.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    }
+    .is_err()
+    {
+        return Err(win_op_error("move_window"));
+    }
+
+    let deadline = Instant::now() + PAN_TIMEOUT;
+    while Instant::now() < deadline {
+        check(ctrl, target, true)?;
+        let actual = geometry(target.hwnd)?;
+        if actual.origin == origin {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    Err(with_detail(
+        error("error.window.control_failed"),
+        "move_timeout",
+    ))
+}
+
+fn pan_to_point(
+    ctrl: &ScanControl,
+    target: &Target,
+    point: POINT,
+    work: RECT,
+    current_origin: POINT,
+) -> Result<POINT, Error> {
+    let clamped = POINT {
+        x: pan_axis(
+            current_origin.x,
+            point.x,
+            target.width,
+            work.left,
+            work.right,
+        ),
+        y: pan_axis(
+            current_origin.y,
+            point.y,
+            target.height,
+            work.top,
+            work.bottom,
+        ),
+    };
+    let center = POINT {
+        x: work.left + (work.right - work.left) / 2 - point.x,
+        y: work.top + (work.bottom - work.top) / 2 - point.y,
+    };
+
+    let mut last_origin = current_origin;
+    for desired in [clamped, center] {
+        if desired == last_origin {
+            continue;
+        }
+        move_origin(ctrl, target, desired)?;
+        last_origin = desired;
+        let actual = geometry(target.hwnd)?;
+        let screen = POINT {
+            x: actual.origin.x + point.x,
+            y: actual.origin.y + point.y,
+        };
+        if is_screen_point_accessible(target.hwnd, screen, work) {
+            return Ok(screen);
+        }
+    }
+
+    Err(with_detail(
+        error("error.window.obscured"),
+        "point_obscured",
+    ))
+}
+
+fn outside_park_point(size: Geometry, work: RECT) -> Option<POINT> {
+    let win_top = size.origin.y.max(work.top);
+    let win_bottom = (size.origin.y + size.height).min(work.bottom);
+    let y = if win_top < win_bottom {
+        win_top + (win_bottom - win_top) / 2
+    } else {
+        work.top + (work.bottom - work.top) / 2
+    };
+
+    let left_x = size.origin.x - 2;
+    if left_x >= work.left && left_x < work.right {
+        return Some(POINT { x: left_x, y });
+    }
+    let right_x = size.origin.x + size.width + 2;
+    if right_x >= work.left && right_x < work.right {
+        return Some(POINT { x: right_x, y });
+    }
+    None
 }
 
 pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
@@ -508,69 +624,48 @@ pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
         ));
     }
 
-    let mut visible = VisibleIntersections {
-        region: RECT {
-            left: bounds[0] + size.origin.x,
-            top: bounds[1] + size.origin.y,
-            right: bounds[2] + size.origin.x,
-            bottom: bounds[3] + size.origin.y,
-        },
-        intersections: Vec::new(),
+    let work = primary_work_area()?;
+    let region = RECT {
+        left: bounds[0] + size.origin.x,
+        top: bounds[1] + size.origin.y,
+        right: bounds[2] + size.origin.x,
+        bottom: bounds[3] + size.origin.y,
     };
 
-    let _ = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(enum_monitors_proc),
-            LPARAM(&mut visible as *mut _ as isize),
-        )
-    };
-
-    visible.intersections.sort_by(|a, b| {
-        let area_a =
-            (i64::from(a.right) - i64::from(a.left)) * (i64::from(a.bottom) - i64::from(a.top));
-        let area_b =
-            (i64::from(b.right) - i64::from(b.left)) * (i64::from(b.bottom) - i64::from(b.top));
-        area_b.cmp(&area_a)
-    });
-
-    for intersection in visible.intersections {
-        let x = intersection.left.max(intersection.right - 2);
-        for fraction in [0.5, 0.25, 0.75, 0.1, 0.9] {
-            let y = intersection.top
-                + ((intersection.bottom - intersection.top - 1) as f64 * fraction) as i32;
-            let hit = unsafe { WindowFromPoint(POINT { x, y }) };
-            if unsafe { GetAncestor(hit, GA_ROOT) } == target.hwnd {
-                return Ok(POINT {
-                    x: x - size.origin.x,
-                    y: y - size.origin.y,
-                });
+    let mut overlap = RECT::default();
+    if unsafe { IntersectRect(&mut overlap, &region, &work) }.as_bool() {
+        // Prefer the right edge first (e.g. Compendium's scroll lane sits past the last card column).
+        let x_candidates = [
+            overlap.left.max(overlap.right - 2),
+            overlap.left + (overlap.right - overlap.left) / 2,
+            overlap.left,
+        ];
+        for x in x_candidates {
+            for fraction in [0.5, 0.25, 0.75, 0.1, 0.9] {
+                let y = overlap.top + ((overlap.bottom - overlap.top - 1) as f64 * fraction) as i32;
+                let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+                if unsafe { GetAncestor(hit, GA_ROOT) } == target.hwnd {
+                    return Ok(POINT {
+                        x: x - size.origin.x,
+                        y: y - size.origin.y,
+                    });
+                }
             }
         }
     }
 
-    Err(with_detail(
-        error("error.window.obscured"),
-        "scroll_region_obscured",
-    ))
-}
-
-pub fn primary_monitor_height() -> i32 {
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    if unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
-        (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1)
-    } else {
-        1080
-    }
+    // No visible slice is currently unobstructed; return a client point so `position_pointer` pans it in.
+    Ok(POINT {
+        x: bounds[0].max(bounds[2] - 2),
+        y: bounds[1] + (bounds[3] - bounds[1]) / 2,
+    })
 }
 
 pub fn is_point_accessible(target: &Target, point: POINT) -> bool {
     let Ok(size) = geometry(target.hwnd) else {
+        return false;
+    };
+    let Ok(work) = primary_work_area() else {
         return false;
     };
     if point.x < 0 || point.y < 0 || point.x >= target.width || point.y >= target.height {
@@ -580,13 +675,7 @@ pub fn is_point_accessible(target: &Target, point: POINT) -> bool {
         x: size.origin.x + point.x,
         y: size.origin.y + point.y,
     };
-    let on_monitor = !unsafe { MonitorFromPoint(screen, MONITOR_DEFAULTTONULL) }.is_invalid();
-    if !on_monitor {
-        return false;
-    }
-    let hit = unsafe { WindowFromPoint(screen) };
-    let root = unsafe { GetAncestor(hit, GA_ROOT) };
-    root == target.hwnd
+    is_screen_point_accessible(target.hwnd, screen, work)
 }
 
 pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
@@ -598,20 +687,42 @@ pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Re
             "point_outside_client",
         ));
     }
-    let screen = POINT {
+    let work = primary_work_area()?;
+    let current_screen = POINT {
         x: size.origin.x + point.x,
         y: size.origin.y + point.y,
     };
-    let on_monitor = !unsafe { MonitorFromPoint(screen, MONITOR_DEFAULTTONULL) }.is_invalid();
-    let hit = unsafe { WindowFromPoint(screen) };
-    if !on_monitor || unsafe { GetAncestor(hit, GA_ROOT) } != target.hwnd {
-        return Err(with_detail(
-            error("error.window.obscured"),
-            "point_obscured",
-        ));
-    }
+    let screen = if is_screen_point_accessible(target.hwnd, current_screen, work) {
+        current_screen
+    } else {
+        pan_to_point(ctrl, target, point, work, size.origin)?
+    };
     if unsafe { SetCursorPos(screen.x, screen.y) }.is_err() {
         return Err(win_op_error("move_pointer"));
+    }
+    Ok(())
+}
+
+/// Move the cursor away from recently interacted UI without panning the window.
+/// Uses `point` when currently reachable; otherwise falls back to just outside the game window.
+pub fn park_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
+    check(ctrl, target, true)?;
+    let size = geometry(target.hwnd)?;
+    let Ok(work) = primary_work_area() else {
+        return Ok(());
+    };
+    if point.x >= 0 && point.y >= 0 && point.x < target.width && point.y < target.height {
+        let screen = POINT {
+            x: size.origin.x + point.x,
+            y: size.origin.y + point.y,
+        };
+        if is_screen_point_accessible(target.hwnd, screen, work) {
+            let _ = unsafe { SetCursorPos(screen.x, screen.y) };
+            return Ok(());
+        }
+    }
+    if let Some(outside) = outside_park_point(size, work) {
+        let _ = unsafe { SetCursorPos(outside.x, outside.y) };
     }
     Ok(())
 }
@@ -662,7 +773,7 @@ pub fn scroll_with_hover(
     target: &Target,
     point: POINT,
     notches: i32,
-    park: Option<POINT>,
+    park: POINT,
 ) -> Result<(), Error> {
     if !(1..=MAX_WHEEL_NOTCHES).contains(&notches) {
         return Err(with_detail(
@@ -673,11 +784,8 @@ pub fn scroll_with_hover(
     position_pointer(ctrl, target, point)?;
     thread::sleep(Duration::from_millis(60));
     wheel(ctrl, target, notches)?;
-    if let Some(park_pt) = park {
-        thread::sleep(Duration::from_millis(50));
-        let _ = position_pointer(ctrl, target, park_pt);
-    }
-    Ok(())
+    thread::sleep(Duration::from_millis(50));
+    park_pointer(ctrl, target, park)
 }
 
 pub fn click(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
@@ -725,13 +833,10 @@ pub fn click_and_park(
     ctrl: &ScanControl,
     target: &Target,
     point: POINT,
-    park: Option<POINT>,
+    park: POINT,
 ) -> Result<(), Error> {
     click_at(ctrl, target, point)?;
-    if let Some(park_pt) = park {
-        let _ = position_pointer(ctrl, target, park_pt);
-    }
-    Ok(())
+    park_pointer(ctrl, target, park)
 }
 
 pub fn press_key(ctrl: &ScanControl, target: &Target, vk: u16) -> Result<(), Error> {
@@ -768,4 +873,68 @@ pub fn press_key(ctrl: &ScanControl, target: &Target, vk: u16) -> Result<(), Err
         return Err(win_op_error("key_up"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pan_axis_keeps_reachable_axis_unchanged() {
+        assert_eq!(pan_axis(480, 322, 960, 0, 1920), 480);
+        assert_eq!(pan_axis(-1399, 1915, 3840, 0, 1032), -1399);
+    }
+
+    #[test]
+    fn pan_axis_clamps_oversized_and_undersized_axes_safely() {
+        // Tall 3840px window on 1032px work area.
+        assert_eq!(pan_axis(0, 1915, 3840, 0, 1032), -1399);
+        assert_eq!(pan_axis(-1399, 20, 3840, 0, 1032), 0);
+        assert_eq!(pan_axis(0, 3820, 3840, 0, 1032), -2808);
+
+        // Top taskbar starting at y = 48.
+        assert_eq!(pan_axis(-1000, 20, 3840, 48, 1080), 48);
+
+        // Window narrower than work area (960 < 1920) must not panic on reversed bounds.
+        let origin_x = pan_axis(-1200, 100, 960, 0, 1920);
+        assert!((0..=960).contains(&origin_x));
+        assert!((0..1920).contains(&(origin_x + 100)));
+    }
+
+    #[test]
+    fn outside_park_point_prefers_left_then_right_within_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let centered = Geometry {
+            width: 960,
+            height: 3840,
+            origin: POINT { x: 480, y: -1399 },
+        };
+        assert_eq!(
+            outside_park_point(centered, work),
+            Some(POINT { x: 478, y: 516 })
+        );
+
+        let flush_left = Geometry {
+            width: 960,
+            height: 3840,
+            origin: POINT { x: 0, y: -1399 },
+        };
+        assert_eq!(
+            outside_park_point(flush_left, work),
+            Some(POINT { x: 962, y: 516 })
+        );
+
+        let tight = RECT {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 1032,
+        };
+        assert_eq!(outside_park_point(flush_left, tight), None);
+    }
 }

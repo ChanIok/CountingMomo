@@ -156,11 +156,6 @@ fn capture_fresh_frame(ctx: &mut WorkerContext, delay_ms: u64) -> Result<Option<
     wait_frame(ctx, capture::source_time(), 1.2, false)
 }
 
-fn park_pointer(ctx: &WorkerContext, ui: &UiTransform) {
-    let target = ctx.session.resources.target;
-    let _ = window::position_pointer(&ctx.control, &target, ui.point(PARK_X, PARK_Y));
-}
-
 /// Sample luma mean, stddev, and horizontal stroke gradient across a sidebar tab slot
 /// on a 2-design-unit grid (scale-invariant across 720p..4K and tall aspect ratios).
 fn tab_slot_stats(bgr: &BgrImage, ui: &UiTransform, cy: f64) -> (f64, f64, f64) {
@@ -594,25 +589,13 @@ fn inspect_suit_components(
             200.0,
         ];
         let initial_notches = (((comp_count - vis_slots) as i32) * 20 + 24).clamp(32, 160);
-        window::scroll_with_hover(
-            &ctx.control,
-            &target,
-            scroll_pt,
-            initial_notches,
-            Some(park_pt),
-        )?;
+        window::scroll_with_hover(&ctx.control, &target, scroll_pt, initial_notches, park_pt)?;
         thread::sleep(Duration::from_millis(280));
         let mut frame2 = settled_frame_after(ctx, capture::source_time(), 1.2, false)?;
         let mut strip_diff = region_diff_fraction(&frame.bgr, &frame2.bgr, ui, strip_rect, 18);
         if strip_diff < 0.01 {
             thread::sleep(Duration::from_millis(260));
-            window::scroll_with_hover(
-                &ctx.control,
-                &target,
-                scroll_pt,
-                initial_notches,
-                Some(park_pt),
-            )?;
+            window::scroll_with_hover(&ctx.control, &target, scroll_pt, initial_notches, park_pt)?;
             thread::sleep(Duration::from_millis(280));
             frame2 = settled_frame_after(ctx, capture::source_time(), 1.2, false)?;
             strip_diff = region_diff_fraction(&frame.bgr, &frame2.bgr, ui, strip_rect, 18);
@@ -653,7 +636,7 @@ fn inspect_suit_components(
         // Confirm the strip has reached the right boundary before inspecting tail slots at `tail_x0`.
         let mut extra_scrolls = 0usize;
         for _ in 0..6 {
-            window::scroll_with_hover(&ctx.control, &target, scroll_pt, 40, Some(park_pt))?;
+            window::scroll_with_hover(&ctx.control, &target, scroll_pt, 40, park_pt)?;
             thread::sleep(Duration::from_millis(220));
             let next = settled_frame_after(ctx, capture::source_time(), 1.0, false)?;
             let more_diff = region_diff_fraction(&frame2.bgr, &next.bgr, ui, strip_rect, 18);
@@ -795,11 +778,8 @@ fn open_suit_detail_panel(
     let park_pt = ui.point(PARK_X, PARK_Y);
     for jitter_y in [0.0, -10.0, 10.0] {
         let pt = ui.point(click_dx, click_dy + jitter_y);
-        if !window::is_point_accessible(&target, pt) {
-            continue;
-        }
         let after_click = capture::source_time();
-        window::click_and_park(&ctx.control, &target, pt, Some(park_pt))?;
+        window::click_and_park(&ctx.control, &target, pt, park_pt)?;
         // Component strip ignores pointer and wheel input for `visible_slots * 50ms + 400ms` (~0.70s) after opening.
         thread::sleep(Duration::from_millis(720));
         let make_frame = settled_frame_after(ctx, after_click, 2.5, true)?;
@@ -831,7 +811,7 @@ fn exit_suit_detail_panel(
                 &ctx.control,
                 &target,
                 ui.point(BACK_BTN_X, BACK_BTN_Y),
-                Some(park_pt),
+                park_pt,
             )?;
         }
         thread::sleep(Duration::from_millis(380));
@@ -873,9 +853,6 @@ fn scan_suit_detail_panel(
     let mut inspected_count = 0usize;
     let mut frame = initial_frame;
     let max_suits = catalog.suits.len() + 2;
-
-    // Park the cursor out of the way so opening the detail view does not trigger hover tooltips.
-    park_pointer(ctx, ui);
 
     for _ in 0..max_suits {
         window::check(&ctx.control, &target, true)?;
@@ -950,18 +927,7 @@ fn scan_suit_detail_panel(
         for attempt in 0..max_attempts {
             let y_jitter = [0.0, -8.0, 8.0][attempt];
             let right_pt = ui.point(RIGHT_SUIT_BTN_X, RIGHT_SUIT_BTN_Y + ui.center_dy + y_jitter);
-            if !window::is_point_accessible(&target, right_pt) {
-                ctx.session.trace.issue(
-                    format!(
-                        "suit_make: right_btn_obscured pt=({},{}) target={}x{}",
-                        right_pt.x, right_pt.y, target.width, target.height
-                    ),
-                    Some(&frame.bgr),
-                    Some("anomaly_suit_make_right_obscured"),
-                );
-                break;
-            }
-            window::click_and_park(&ctx.control, &target, right_pt, Some(park_pt))?;
+            window::click_and_park(&ctx.control, &target, right_pt, park_pt)?;
             // Component icons fade in and ignore input for ~0.70s after switching outfits.
             // On tall vertical frames, outfit transitions (especially done->done) alter < 3% of the
             // full window, so read a fresh settled frame directly and check the portrait ID instead
@@ -1062,19 +1028,16 @@ struct ScannedSuitRow {
 struct SuitPageInspection {
     rows: Vec<ScannedSuitRow>,
     hover_pts: Vec<(f64, f64)>,
-    first_accessible_card: Option<(f64, f64)>,
     tab_cls: Option<u8>,
     has_grid_hole: bool,
     has_non_final_partial: bool,
     unresolved_cards: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_suit_list_page(
     bgr: &BgrImage,
     ui: &UiTransform,
     catalog: &ScanCatalog,
-    target: &window::Target,
     x0: f64,
     row_ys: &[f64],
     top_unmasked: f64,
@@ -1082,7 +1045,6 @@ fn inspect_suit_list_page(
 ) -> SuitPageInspection {
     let mut rows = Vec::with_capacity(row_ys.len());
     let mut hover_pts = Vec::new();
-    let mut first_accessible_card: Option<(f64, f64)> = None;
     let mut tab_cls: Option<u8> = None;
     let mut has_grid_hole = false;
     let mut has_non_final_partial = false;
@@ -1115,11 +1077,6 @@ fn inspect_suit_list_page(
             let click_dx = cx + 150.0;
             let click_dy = ry + 185.0;
             hover_pts.push((click_dx, click_dy));
-            if first_accessible_card.is_none()
-                && window::is_point_accessible(target, ui.point(click_dx, click_dy))
-            {
-                first_accessible_card = Some((click_dx, click_dy));
-            }
 
             let m = match_suit_portrait_filtered(
                 bgr,
@@ -1179,7 +1136,6 @@ fn inspect_suit_list_page(
     SuitPageInspection {
         rows,
         hover_pts,
-        first_accessible_card,
         tab_cls,
         has_grid_hole,
         has_non_final_partial,
@@ -1304,7 +1260,6 @@ fn scan_suit_list_tab(
     let mut done_ids: HashSet<u32> = HashSet::new();
     let mut pending_ids: HashSet<u32> = HashSet::new();
     let mut pending_clicks: Vec<(usize, f64, f64)> = Vec::new();
-    let mut page_first_accessible_card: Option<(f64, f64)> = None;
     let mut page_hover_pts: Vec<(f64, f64)> = Vec::new();
     let mut unresolved_cards = 0usize;
     let mut exit_reason = "scroll_limit";
@@ -1346,7 +1301,6 @@ fn scan_suit_list_tab(
             &prev_frame.bgr,
             ui,
             catalog,
-            &target,
             x0,
             &row_ys,
             top_unmasked,
@@ -1375,7 +1329,6 @@ fn scan_suit_list_tab(
                     &extra_frame.bgr,
                     ui,
                     catalog,
-                    &target,
                     x0,
                     &row_ys,
                     top_unmasked,
@@ -1416,7 +1369,6 @@ fn scan_suit_list_tab(
             tab_cls = suit_page.tab_cls;
         }
         page_hover_pts = suit_page.hover_pts;
-        page_first_accessible_card = suit_page.first_accessible_card;
         let page_rows = suit_page.rows;
 
         let tab_key = suit_tab_key(tab_cls.unwrap_or(3));
@@ -1620,7 +1572,7 @@ fn scan_suit_list_tab(
                 thread::sleep(Duration::from_millis(240));
             }
             let scroll_pt = pick_suit_scroll_point(ctx, ui, view_bottom, &page_hover_pts, attempt)?;
-            window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, Some(park_pt))?;
+            window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, park_pt)?;
             let after_wheel = capture::source_time();
             thread::sleep(Duration::from_millis(140));
             let Some(mut cand) = wait_frame(ctx, after_wheel, 1.2, false)? else {
@@ -1798,20 +1750,17 @@ fn scan_suit_list_tab(
     let mut make_inspected = 0usize;
 
     if !pending_ids.is_empty() || unresolved_cards > 0 {
-        // Pick an on-monitor outfit card to open the detail view. Incomplete outfits appear at the top
-        // of the list, so scroll back until `at_top` (up to 3 attempts) if page 0 holds a pending outfit;
-        // falling back to any on-monitor card is also safe because the detail view wraps around.
+        // Pick an outfit card on the current page to open the detail view. Incomplete outfits appear
+        // at the top of the list, so scroll back until `at_top` (up to 3 attempts) if page 0 holds a
+        // pending outfit; falling back to any current-page card is also safe because the detail view wraps.
         let mut entry_click: Option<(f64, f64)> = pending_clicks
             .iter()
-            .find(|(pg, dx, dy)| {
-                *pg == scrolled_pages && window::is_point_accessible(&target, ui.point(*dx, *dy))
-            })
+            .find(|(pg, _, _)| *pg == scrolled_pages)
             .map(|(_, dx, dy)| (*dx, *dy));
 
         if entry_click.is_none()
             && scrolled_pages > 0
             && let Some(&(0, dx, dy)) = pending_clicks.first()
-            && window::is_point_accessible(&target, ui.point(dx, dy))
             && let Ok(scroll_pt) = pick_suit_scroll_point(ctx, ui, view_bottom, &page_hover_pts, 0)
         {
             for _ in 0..3 {
@@ -1821,7 +1770,7 @@ fn scan_suit_list_tab(
                 thread::sleep(Duration::from_millis(60));
                 let _ = window::wheel(&ctx.control, &target, -45);
                 thread::sleep(Duration::from_millis(50));
-                let _ = window::position_pointer(&ctx.control, &target, park_pt);
+                window::park_pointer(&ctx.control, &target, park_pt)?;
                 let after_up = capture::source_time();
                 thread::sleep(Duration::from_millis(180));
                 if let Ok(Some(top_frame)) = wait_frame(ctx, after_up, 1.2, false) {
@@ -1838,7 +1787,7 @@ fn scan_suit_list_tab(
         }
 
         let (click_dx, click_dy) = entry_click
-            .or(page_first_accessible_card)
+            .or_else(|| page_hover_pts.first().copied())
             .unwrap_or((x0 + 150.0, SUIT_CARD_Y0 + 185.0));
 
         if let Some(make_frame) = open_suit_detail_panel(ctx, ui, catalog, click_dx, click_dy)? {
@@ -2548,7 +2497,7 @@ fn scan_item_grid(
             }
             let scroll_pt =
                 pick_dress_scroll_point(ctx, ui, x0, tile_bottom, &card_hover_pts, attempt)?;
-            window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, Some(park_pt))?;
+            window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, park_pt)?;
             let after_wheel = capture::source_time();
             thread::sleep(Duration::from_millis(140));
             let Some(mut cand) = wait_frame(ctx, after_wheel, 1.2, false)? else {
@@ -2904,7 +2853,7 @@ pub fn run(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
                 let after_tab = capture::source_time();
                 runtime::must(
                     &ctrl,
-                    window::click_and_park(&ctrl, &target, tab_pt, Some(park_pt)),
+                    window::click_and_park(&ctrl, &target, tab_pt, park_pt),
                 )?;
                 // Item grids stagger entry fade-ins by (cols + vis_rows - 1) * 50ms.
                 thread::sleep(Duration::from_millis(tab_anim_ms));

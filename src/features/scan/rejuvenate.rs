@@ -192,8 +192,7 @@ fn click_sidebar_slot(ctx: &WorkerContext, ui: &UiTransform, slot: usize) -> Res
     let pt = ui.point(SIDEBAR_CLICK_X, sidebar_slot_center_y(slot));
     window::click_at(&ctx.control, &target, pt)?;
     thread::sleep(Duration::from_millis(25));
-    let _ = window::position_pointer(&ctx.control, &target, ui.point(PARK_X, PARK_Y));
-    Ok(())
+    window::park_pointer(&ctx.control, &target, ui.point(PARK_X, PARK_Y))
 }
 
 fn sidebar_and_grid_diff(a: &BgrImage, b: &BgrImage, ui: &UiTransform) -> (f64, f64) {
@@ -578,7 +577,7 @@ fn pick_scroll_point(
         for offset in 0..card_pts.len() {
             let (dx, dy) = card_pts[(attempt + offset) % card_pts.len()];
             let pt = ui.point(dx, dy);
-            if window::position_pointer(&ctx.control, &target, pt).is_ok() {
+            if window::is_point_accessible(&target, pt) {
                 return Ok(pt);
             }
         }
@@ -1051,7 +1050,7 @@ fn scan_category(
                 thread::sleep(Duration::from_millis(240));
             }
             let scroll_pt = pick_scroll_point(ctx, ui, &card_hover_pts, attempt)?;
-            window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, Some(park_pt))?;
+            window::scroll_with_hover(&ctx.control, &target, scroll_pt, notches, park_pt)?;
             let after_wheel = capture::source_time();
             thread::sleep(Duration::from_millis(140));
             let Some(mut cand) = wait_frame(ctx, after_wheel, 1.2, false)? else {

@@ -202,7 +202,7 @@ fn pause(ctx: &WorkerContext, duration: f64) -> Result<(), Error> {
 }
 
 fn park(ctx: &WorkerContext) -> Result<(), Error> {
-    window::position_pointer(
+    window::park_pointer(
         &ctx.control,
         &ctx.session.resources.target,
         POINT {
