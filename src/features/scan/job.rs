@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
-use crate::core::{AppState, Error, arg, error, error_with, with_detail};
+use crate::core::{AppState, Error, arg, error, error_with, i18n, text_key, with_detail};
 use crate::features::result::ExportData;
 use crate::features::scan::capture::{self, CaptureState};
 use crate::features::scan::control;
@@ -113,62 +113,43 @@ pub fn execute(ctx: &mut WorkerContext) -> Outcome {
     if !ctx.session.trace.sanity_issues.is_empty() {
         let issues = &ctx.session.trace.sanity_issues;
         let count = issues.len();
-        let mut tags: Vec<&'static str> = Vec::new();
-        let mut push_tag = |label: &'static str| {
-            if !tags.contains(&label) {
-                tags.push(label);
-            }
-        };
+        let mut categories: Vec<String> = Vec::new();
         for issue in issues {
-            if issue.contains("unresolved_cards") {
-                push_tag("未识别项/unresolved");
-            }
-            if issue.contains("low_confidence_cards") {
-                push_tag("低置信度/low_confidence");
-            }
-            if issue.contains("switch_no_change") {
-                push_tag("切换未生效/switch");
-            }
-            if issue.contains("stalled") || issue.contains("right_btn_obscured") {
-                push_tag("滚动中断/stalled");
-            }
-            if issue.contains("duplicate_row") || issue.contains("cross_category_duplicate") {
-                push_tag("重复行/duplicate");
-            }
-            if issue.contains("grid_hole")
-                || issue.contains("partial_row")
-                || issue.contains("skipped_rows")
-            {
-                push_tag("漏项或残缺行/missing");
-            }
-            if issue.contains("missing_pending") {
-                push_tag("漏扫待查套装/missing_pending");
-            }
-            if issue.contains("q_order") {
-                push_tag("部件顺序异常/q_order");
-            }
-            if issue.contains("no_items_matched") {
-                push_tag("匹配为0/empty");
+            let token = issue.split([':', ' ']).next().unwrap_or("");
+            if !token.is_empty() {
+                let key = format!("category.{token}");
+                if i18n::has_key(&key) && !categories.contains(&key) {
+                    categories.push(key);
+                }
             }
         }
-        let summary_tags = if tags.is_empty() {
-            "sanity".to_string()
-        } else {
-            tags.join("、")
-        };
         let preview = issues
             .iter()
             .take(3)
             .cloned()
             .collect::<Vec<_>>()
             .join("; ");
-        let warning = with_detail(
-            error_with(
-                "error.scan.sanity_warning",
-                vec![arg(count), arg(summary_tags)],
+        let base = match categories.as_slice() {
+            [c0] => error_with(
+                "error.scan.sanity_warning_one",
+                vec![text_key(c0.clone()), arg(count)],
             ),
-            preview,
-        );
+            [c0, c1] => error_with(
+                "error.scan.sanity_warning_two",
+                vec![text_key(c0.clone()), text_key(c1.clone()), arg(count)],
+            ),
+            [c0, c1, ..] => error_with(
+                "error.scan.sanity_warning_many",
+                vec![
+                    text_key(c0.clone()),
+                    text_key(c1.clone()),
+                    arg(categories.len()),
+                    arg(count),
+                ],
+            ),
+            [] => error_with("error.scan.sanity_warning_generic", vec![arg(count)]),
+        };
+        let warning = with_detail(base, preview);
         if outcome.warning.is_empty() {
             outcome.warning = warning;
         } else {
@@ -196,7 +177,7 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
     let mut scan = state.scan.borrow_mut();
     if scan.worker.is_some() {
         state.window.borrow_mut().original = original_window;
-        return Err(error("error.scan.worker_not_joined"));
+        return Err(with_detail(error("error.unexpected"), "worker_not_joined"));
     }
 
     let ctrl = scan.control.clone();
@@ -230,9 +211,9 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
             let mut outcome = if let Err(ref err) = apartment {
                 Outcome {
                     status: Phase::Failed,
-                    message: error_with(
-                        "error.scan.com_initialize",
-                        vec![arg(format!("{:08X}", err.code().0 as u32))],
+                    message: with_detail(
+                        error("error.unexpected"),
+                        format!("RoInitialize(MTA): {:08X}", err.code().0 as u32),
                     ),
                     ..Default::default()
                 }
@@ -242,9 +223,9 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
                     Err(payload) => {
                         let detail = panic_message(payload);
                         let msg = if detail.is_empty() {
-                            error("error.scan.exception")
+                            error("error.unexpected")
                         } else {
-                            with_detail(error("error.scan.exception"), detail)
+                            with_detail(error("error.unexpected"), detail)
                         };
                         let _ = capture::stop(&mut ctx.capture, &ctx.control);
                         let _ = window::restore(&mut ctx.original_window);
@@ -260,7 +241,10 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
             outcome.elapsed_seconds = started.elapsed().as_secs_f64();
 
             if let Err(diag_err) = diagnostics::save(&ctx, &mut outcome) {
-                let mut warning = error("error.diagnostics.save_failed");
+                let mut warning = with_detail(
+                    error("error.storage.write_failed"),
+                    "diagnostics_save_failed",
+                );
                 warning.related.push(diag_err);
                 if outcome.warning.is_empty() {
                     outcome.warning = warning;
@@ -297,8 +281,8 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
         Err(err) => {
             state.window.borrow_mut().original = original_window;
             Err(with_detail(
-                error("error.scan.start_worker"),
-                err.to_string(),
+                error("error.unexpected"),
+                format!("spawn scan-worker: {err}"),
             ))
         }
     }

@@ -36,7 +36,7 @@ impl ReusableTimer {
         .map_err(|_| {
             let code = unsafe { GetLastError().0 };
             with_detail(
-                error("error.timer.failed"),
+                error("error.unexpected"),
                 format!("CreateWaitableTimerExW Win32={code}"),
             )
         })?;
@@ -73,7 +73,7 @@ pub fn sleep_until(deadline: Instant) -> Result<(), Error> {
     if unsafe { SetWaitableTimer(handle, &due, 0, None, None, false) }.is_err() {
         let code = unsafe { GetLastError().0 };
         return Err(with_detail(
-            error("error.timer.failed"),
+            error("error.unexpected"),
             format!("SetWaitableTimer Win32={code}"),
         ));
     }
@@ -82,7 +82,7 @@ pub fn sleep_until(deadline: Instant) -> Result<(), Error> {
     if waited != WAIT_OBJECT_0 {
         let code = unsafe { GetLastError().0 };
         return Err(with_detail(
-            error("error.timer.failed"),
+            error("error.unexpected"),
             format!("WaitForSingleObject result={} Win32={code}", waited.0),
         ));
     }

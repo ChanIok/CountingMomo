@@ -100,8 +100,11 @@ pub struct CaptureState {
     pub session: Option<GraphicsCaptureSession>,
 }
 
-fn win_err(key: &str, err: WinError) -> Error {
-    with_detail(error(key), err.message())
+fn win_err(op: &str, err: WinError) -> Error {
+    with_detail(
+        error("error.unexpected"),
+        format!("{op}: {}", err.message()),
+    )
 }
 
 fn client_box(
@@ -116,7 +119,10 @@ fn client_box(
     }
     let mut origin = POINT::default();
     if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
-        return Err(error("error.capture.client_origin_failed"));
+        return Err(with_detail(
+            error("error.window.control_failed"),
+            "client_origin_failed",
+        ));
     }
 
     let mut bounds = Vec::with_capacity(2);
@@ -166,11 +172,11 @@ where
     let frame_ref = frame.as_ref().unwrap();
     let source = frame_ref
         .SystemRelativeTime()
-        .map_err(|e| win_err("error.capture.read_failed", e))?
+        .map_err(|e| win_err("capture_read", e))?
         .duration;
     let content = frame_ref
         .ContentSize()
-        .map_err(|e| win_err("error.capture.read_failed", e))?;
+        .map_err(|e| win_err("capture_read", e))?;
     if content.Width <= 0 || content.Height <= 0 {
         return Ok(None);
     }
@@ -179,8 +185,7 @@ where
         && (content.Width != capture.pool_size.Width || content.Height != capture.pool_size.Height)
     {
         if let Some(f) = frame.take() {
-            f.Close()
-                .map_err(|e| win_err("error.capture.read_failed", e))?;
+            f.Close().map_err(|e| win_err("capture_read", e))?;
         }
         let runtime_device = capture.runtime_device.as_ref().unwrap();
         let pool = capture.pool.as_ref().unwrap();
@@ -190,19 +195,18 @@ where
             FRAME_POOL_SIZE,
             content,
         )
-        .map_err(|e| win_err("error.capture.read_failed", e))?;
+        .map_err(|e| win_err("capture_read", e))?;
         capture.pool_size = content;
         return Ok(None);
     }
 
     let surface = frame_ref
         .Surface()
-        .map_err(|e| win_err("error.capture.read_failed", e))?;
-    let access: IDirect3DDxgiInterfaceAccess = surface
-        .cast()
-        .map_err(|e| win_err("error.capture.read_failed", e))?;
+        .map_err(|e| win_err("capture_read", e))?;
+    let access: IDirect3DDxgiInterfaceAccess =
+        surface.cast().map_err(|e| win_err("capture_read", e))?;
     let texture: ID3D11Texture2D =
-        unsafe { access.GetInterface() }.map_err(|e| win_err("error.capture.read_failed", e))?;
+        unsafe { access.GetInterface() }.map_err(|e| win_err("capture_read", e))?;
 
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
@@ -219,7 +223,10 @@ where
     )?
     else {
         if !capture.awaiting_target_size {
-            return Err(error("error.capture.client_region_unknown"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                "client_region_unknown",
+            ));
         }
         return Ok(None);
     };
@@ -293,7 +300,7 @@ where
     let staging = capture.staging.as_ref().unwrap();
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .map_err(|e| win_err("error.capture.read_failed", e))?;
+        .map_err(|e| win_err("capture_read", e))?;
 
     let row_pitch = mapped.RowPitch as usize;
     let total_bytes = row_pitch * (settings.height as usize);
@@ -327,7 +334,7 @@ where
         .comparison
         .reference
         .as_ref()
-        .ok_or_else(|| error("error.capture.not_started"))?;
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?;
     let client = RECT {
         left: 0,
         top: 0,
@@ -361,7 +368,7 @@ where
             if err.code().0 == 0 {
                 None
             } else {
-                return Err(win_err("error.capture.read_failed", err));
+                return Err(win_err("capture_read", err));
             }
         }
     };
@@ -378,15 +385,13 @@ where
                 }
             }
             Err(err) => {
-                result = Err(win_err("error.capture.read_failed", err));
+                result = Err(win_err("capture_read", err));
             }
         }
     }
 
     if let Some(f) = frame.take()
-        && let Err(close_err) = f
-            .Close()
-            .map_err(|e| win_err("error.capture.read_failed", e))
+        && let Err(close_err) = f.Close().map_err(|e| win_err("capture_read", e))
     {
         match &mut result {
             Ok(_) => result = Err(close_err),
@@ -412,7 +417,10 @@ pub fn source_time() -> i64 {
 
 pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<(), Error> {
     if ctx.capture.session.is_some() || ctx.capture.pool.is_some() || ctx.capture.item.is_some() {
-        return Err(error("error.capture.already_started"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "capture_already_started",
+        ));
     }
 
     let area = settings.comparison_rect;
@@ -429,27 +437,34 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         || !settings.stable_seconds.is_finite()
         || settings.stable_seconds <= 0.0
     {
-        return Err(error("error.capture.invalid_settings"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "capture_invalid_settings",
+        ));
     }
 
     let result: Result<(), Error> = (|| {
-        if !GraphicsCaptureSession::IsSupported()
-            .map_err(|e| win_err("error.capture.start_failed", e))?
-        {
-            return Err(error("error.capture.unsupported"));
+        if !GraphicsCaptureSession::IsSupported().map_err(|e| win_err("capture_start", e))? {
+            return Err(with_detail(
+                error("error.system.unsupported"),
+                "wgc_unsupported",
+            ));
         }
 
         let has_cursor_control = ApiInformation::IsPropertyPresent(
             &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
             &HSTRING::from("IsCursorCaptureEnabled"),
         )
-        .map_err(|e| win_err("error.capture.start_failed", e))?;
+        .map_err(|e| win_err("capture_start", e))?;
         if !has_cursor_control {
-            return Err(error("error.capture.cursor_control_unsupported"));
+            return Err(with_detail(
+                error("error.system.unsupported"),
+                "cursor_control_unsupported",
+            ));
         }
 
         let frame_ready = unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
 
         let mut callback_signal = HANDLE::default();
         if let Err(err) = unsafe {
@@ -464,7 +479,7 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             )
         } {
             let _ = unsafe { CloseHandle(frame_ready) };
-            return Err(win_err("error.capture.start_failed", err));
+            return Err(win_err("capture_start", err));
         }
         let callback_signal = OwnedEventHandle(callback_signal);
 
@@ -490,7 +505,7 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
                 Some(&mut context),
             )
         }
-        .map_err(|e| win_err("error.capture.start_failed", e))?;
+        .map_err(|e| win_err("capture_start", e))?;
 
         ctx.capture.device = device;
         ctx.capture.context = context;
@@ -503,20 +518,18 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             .as_ref()
             .unwrap()
             .cast()
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
         let runtime_device: IDirect3DDevice = inspectable
             .cast()
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
-        let pool_size = item
-            .Size()
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForWindow(hwnd) }.map_err(|e| win_err("capture_start", e))?;
+        let pool_size = item.Size().map_err(|e| win_err("capture_start", e))?;
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &runtime_device,
@@ -524,7 +537,7 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             FRAME_POOL_SIZE,
             pool_size,
         )
-        .map_err(|e| win_err("error.capture.start_failed", e))?;
+        .map_err(|e| win_err("capture_start", e))?;
 
         let handler = TypedEventHandler::new(move |_, _| {
             callback_signal.signal();
@@ -532,17 +545,17 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         });
         let frame_token = pool
             .FrameArrived(&handler)
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
 
         let session = pool
             .CreateCaptureSession(&item)
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
         session
             .SetIsCursorCaptureEnabled(false)
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
         session
             .StartCapture()
-            .map_err(|e| win_err("error.capture.start_failed", e))?;
+            .map_err(|e| win_err("capture_start", e))?;
 
         ctx.capture.runtime_device = Some(runtime_device);
         ctx.capture.pool_size = pool_size;
@@ -573,11 +586,14 @@ where
     F: Fn() -> Result<(), Error>,
 {
     if capture.session.is_none() {
-        return Err(error("error.capture.not_started"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "capture_not_started",
+        ));
     }
     let frame_ready = capture
         .frame_ready
-        .ok_or_else(|| error("error.capture.not_started"))?;
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?;
 
     capture.comparison.stable_since_source = 0;
     capture.comparison.stable_since_wall = None;
@@ -586,7 +602,10 @@ where
     loop {
         check()?;
         if !unsafe { IsWindow(Some(capture.hwnd)) }.as_bool() {
-            return Err(error("error.capture.window_closed"));
+            return Err(with_detail(
+                error("error.game.not_running"),
+                "capture_window_closed",
+            ));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -627,8 +646,8 @@ where
         if waited == WAIT_FAILED {
             let code = unsafe { GetLastError().0 };
             return Err(with_detail(
-                error("error.capture.read_failed"),
-                format!("Win32={code}"),
+                error("error.unexpected"),
+                format!("WaitForSingleObject(frame_ready): Win32={code}"),
             ));
         }
     }
@@ -638,7 +657,7 @@ pub fn stop(capture: &mut CaptureState, ctrl: &ScanControl) -> Result<(), Error>
     let mut failure: Option<Error> = None;
     let mut record = |res: Result<(), WinError>| {
         if let Err(err) = res {
-            let wrapped = win_err("error.capture.stop_failed", err);
+            let wrapped = win_err("capture_stop", err);
             match &mut failure {
                 None => failure = Some(wrapped),
                 Some(first) => first.related.push(wrapped),

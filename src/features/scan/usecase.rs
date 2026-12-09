@@ -119,32 +119,57 @@ pub fn consume_updates(state: &AppState) {
     if let Some(outcome) = result {
         control::release_hotkey(state);
         let outcome_mode = outcome.mode;
-        let next_phase = match outcome.status {
+        let outcome_status = outcome.status;
+        let has_prev = state.result.borrow().get(outcome_mode).is_some();
+        let next_phase = match outcome_status {
             Phase::Completed => Phase::Completed,
-            Phase::Stopped => Phase::Stopped,
+            Phase::Stopped => {
+                if has_prev {
+                    Phase::Completed
+                } else {
+                    Phase::Ready
+                }
+            }
             _ => Phase::Failed,
         };
         {
             let mut scan = state.scan.borrow_mut();
-            let slot = &mut scan.sessions[outcome_mode.index()];
-            slot.phase = next_phase;
-            slot.diagnostic = outcome.diagnostic.clone();
-            slot.message = outcome.message.clone();
+            let (slot_diagnostic, slot_message) = {
+                let slot = &mut scan.sessions[outcome_mode.index()];
+                slot.phase = next_phase;
+                if outcome_status != Phase::Stopped || !outcome.diagnostic.as_os_str().is_empty() {
+                    slot.diagnostic = outcome.diagnostic.clone();
+                }
+                slot.message = if outcome_status == Phase::Failed {
+                    outcome.message.clone()
+                } else {
+                    Error::default()
+                };
+                (slot.diagnostic.clone(), slot.message.clone())
+            };
             if scan.mode == outcome_mode {
                 scan.phase = next_phase;
-                scan.diagnostic = outcome.diagnostic.clone();
-                scan.message = outcome.message.clone();
+                scan.diagnostic = slot_diagnostic;
+                scan.message = slot_message;
             }
         }
-        if !outcome.warning.is_empty() && outcome.status != Phase::Completed {
+        if outcome_status == Phase::Stopped {
+            let mut mw = state.main_window.borrow_mut();
+            mw.notice = error("scan.stopped");
+            mw.notice_until = Some(Instant::now() + Duration::from_secs(4));
+        } else if !outcome.warning.is_empty() && outcome_status != Phase::Completed {
             let mut mw = state.main_window.borrow_mut();
             mw.notice = outcome.warning.clone();
-            mw.notice_until = Some(Instant::now() + Duration::from_secs(30));
+            mw.notice_until = Some(Instant::now() + Duration::from_secs(12));
         }
-        if outcome.status == Phase::Completed {
+        if outcome_status == Phase::Completed {
             state.result.borrow_mut().set(outcome);
         }
-        state.status_window.borrow_mut().mode = outcome_mode;
+        {
+            let mut sw = state.status_window.borrow_mut();
+            sw.mode = outcome_mode;
+            sw.last_status = outcome_status;
+        }
 
         if state.main_window.borrow().closing {
             main_window::close(state);
@@ -167,7 +192,7 @@ pub fn open_diagnostic(state: &AppState) {
     }
     let diagnostic = state.scan.borrow().diagnostic.clone();
     if diagnostic.as_os_str().is_empty() || !diagnostic.is_dir() {
-        main_window::notify(state, error("error.app.no_diagnostics"));
+        main_window::notify(state, error("error.open_failed"));
         return;
     }
     let hwnd = state.main_window.borrow().hwnd;
@@ -183,6 +208,6 @@ pub fn open_diagnostic(state: &AppState) {
         )
     };
     if (res.0 as isize) <= 32 {
-        main_window::notify(state, error("error.app.open_diagnostics"));
+        main_window::notify(state, error("error.open_failed"));
     }
 }

@@ -11,12 +11,13 @@ use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, REC
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
+    ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WindowsProgramming::MulDiv;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, VK_CONTROL, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_LWIN,
     VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
@@ -27,27 +28,29 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CREATESTRUCTW, CW_USEDEFAULT, ChangeWindowMessageFilterEx,
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IDC_ARROW, IsIconic, IsWindow, KillTimer, LoadCursorW, LoadIconW,
-    MB_ICONERROR, MB_OK, MINMAXINFO, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    GetWindowThreadProcessId, HTCAPTION, HTCLIENT, IDC_ARROW, IsIconic, IsWindow, KillTimer,
+    LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MINMAXINFO, MSGFLT_ALLOW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SIZE_MINIMIZED,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, WA_INACTIVE, WHEEL_DELTA, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENTERMENULOOP,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_LEFT,
-    WS_OVERLAPPEDWINDOW,
+    ShowWindow, WA_INACTIVE, WHEEL_DELTA, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED,
+    WM_ENTERMENULOOP, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LEFT, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::core::i18n::{self, Language};
-use crate::core::{AppState, Error, arg, error, error_with, with_detail};
+use crate::core::{AppState, Error, arg, error, with_detail};
 use crate::features::{catalog_update, result, scan, settings, window};
 use crate::ui::backdrop;
 use crate::ui::button::{self, Action};
 use crate::ui::composition;
-use crate::ui::main_window::layout::Layout;
+use crate::ui::main_window::layout::{Layout, TITLEBAR_HEIGHT, WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::ui::status_window;
 use crate::ui::theme;
 use crate::utils::string::to_wide;
@@ -57,6 +60,9 @@ pub const SCAN_UPDATE: u32 = WM_APP + 1;
 pub const THEME_UPDATE: u32 = WM_APP + 2;
 pub const ACTIVATE_INSTANCE: u32 = WM_APP + 3;
 pub const CATALOG_UPDATE: u32 = WM_APP + 4;
+
+const FIXED_WINDOW_STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -74,22 +80,21 @@ pub struct View {
     pub phase: scan::Phase,
     pub stage: scan::Stage,
     pub category: String,
+    pub completed_categories: i32,
+    pub planned_categories: i32,
+    pub category_count: i32,
     pub message: String,
     pub notice: String,
     pub warning: String,
-    pub warning_summary: String,
-    pub theme_label: String,
-    pub repository_label: String,
+    pub theme: String,
     pub language_label: String,
     pub stop_key_label: String,
     pub stop_key_value: String,
     pub recording_stop_key: bool,
     pub debug_diagnostics: bool,
-    pub hotkey_warning: String,
     pub hotkey_available: bool,
     pub focused: Action,
     pub summary_count: i32,
-    pub category_count: i32,
     pub total: i32,
     pub owned: i32,
     pub elapsed: i64,
@@ -119,7 +124,6 @@ pub struct State {
     pub height: u32,
     pub scroll_y: f32,
     pub wheel_delta: i32,
-    pub material: bool,
     pub page: Page,
     pub graphics_failed: bool,
     pub redraw: bool,
@@ -151,7 +155,6 @@ impl Default for State {
             height: 0,
             scroll_y: 0.0,
             wheel_delta: 0,
-            material: false,
             page: Page::Main,
             graphics_failed: false,
             redraw: true,
@@ -172,16 +175,10 @@ impl Default for State {
     }
 }
 
-fn outer_rect(width: i32, height: i32, dpi: u32) -> RECT {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: unsafe { MulDiv(width, dpi as i32, 96) },
-        bottom: unsafe { MulDiv(height, dpi as i32, 96) },
-    };
-    let _ =
-        unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, false, WS_EX_LEFT, dpi) };
-    rect
+fn window_size_for_dpi(dpi: u32) -> (i32, i32) {
+    let w = unsafe { MulDiv(WINDOW_WIDTH as i32, dpi as i32, 96) };
+    let h = unsafe { MulDiv(WINDOW_HEIGHT as i32, dpi as i32, 96) };
+    (w, h)
 }
 
 fn cancel_stop_key_recording(state: &AppState) {
@@ -306,20 +303,12 @@ fn build_view(state: &AppState) -> View {
         i18n::tr(state, "settings.catalog_check")
     };
     let catalog_status_note = if updater.checking {
-        if matches!(mw.catalog_status, scan::catalog::CatalogStatus::Ready(_)) {
-            i18n::tr(state, "catalog.checking")
-        } else {
-            i18n::tr(state, "catalog.downloading_detail")
-        }
+        String::new()
     } else if let Some(req) = &exe_update_required {
         if req.min_version.is_unbounded() {
-            i18n::tr(state, "catalog.exe_too_old_detail_generic")
+            i18n::tr(state, "catalog.exe_too_old_generic")
         } else {
-            i18n::tr_with(
-                state,
-                "catalog.exe_too_old_detail",
-                vec![arg(req.min_version)],
-            )
+            i18n::tr_with(state, "catalog.exe_too_old", vec![arg(req.min_version)])
         }
     } else {
         match &updater.feedback {
@@ -329,30 +318,20 @@ fn build_view(state: &AppState) -> View {
             catalog_update::Feedback::Updated { game_version } => {
                 i18n::tr_with(state, "catalog.updated_notice", vec![arg(game_version)])
             }
-            catalog_update::Feedback::Failed(err) => {
-                let reason = if !err.detail.is_empty() {
-                    err.detail.clone()
-                } else {
-                    i18n::text_message(i18n::current(state), &err.message)
-                };
-                i18n::tr_with(state, "catalog.update_failed_status", vec![arg(reason)])
-            }
-            catalog_update::Feedback::CatalogTooOld { .. } => {
-                i18n::tr(state, "catalog.incompatible_detail")
-            }
+            catalog_update::Feedback::Failed(_) => i18n::tr(state, "catalog.update_failed"),
             _ => match &mw.catalog_status {
                 scan::catalog::CatalogStatus::Ready(meta) => i18n::tr_with(
                     state,
-                    "settings.catalog_ready",
+                    "catalog.ready",
                     vec![
                         arg(&meta.game_version),
                         arg(scan::catalog::format_local_timestamp(meta.generated_at)),
                     ],
                 ),
-                scan::catalog::CatalogStatus::Missing => i18n::tr(state, "catalog.missing_detail"),
-                scan::catalog::CatalogStatus::Invalid => i18n::tr(state, "catalog.invalid_detail"),
-                scan::catalog::CatalogStatus::CatalogTooOld { .. } => {
-                    i18n::tr(state, "catalog.incompatible_detail")
+                scan::catalog::CatalogStatus::Missing
+                | scan::catalog::CatalogStatus::Invalid
+                | scan::catalog::CatalogStatus::CatalogTooOld { .. } => {
+                    i18n::tr(state, "catalog.missing")
                 }
                 scan::catalog::CatalogStatus::ExeTooOld(_) => String::new(),
             },
@@ -370,20 +349,17 @@ fn build_view(state: &AppState) -> View {
         } else {
             i18n::tr(state, &format!("category.{}", scan.progress.category))
         },
-        message: if scan.phase == scan::Phase::Stopped {
-            String::new()
+        completed_categories: scan.progress.completed_categories,
+        planned_categories: scan.progress.planned_categories,
+        category_count: scan.progress.category_count,
+        message: if scan.phase == scan::Phase::Failed {
+            i18n::tr_user_error(state, &scan.message)
         } else {
-            i18n::tr_error(state, &scan.message)
+            String::new()
         },
-        notice: i18n::tr_error(state, &mw.notice),
+        notice: i18n::tr_user_error(state, &mw.notice),
         warning: String::new(),
-        warning_summary: String::new(),
-        theme_label: match settings.values.theme.as_str() {
-            "system" => i18n::tr(state, "settings.theme_system"),
-            "light" => i18n::tr(state, "settings.theme_light"),
-            _ => i18n::tr(state, "settings.theme_dark"),
-        },
-        repository_label: i18n::tr(state, "action.repository"),
+        theme: settings.values.theme.clone(),
         language_label: if i18n::current(state) == Language::ZhCn {
             i18n::tr(state, "settings.language_chinese")
         } else {
@@ -401,15 +377,13 @@ fn build_view(state: &AppState) -> View {
                 i18n::tr(state, "settings.stop_key_press")
             }
         } else {
-            stop_key_text.clone()
+            stop_key_text
         },
         recording_stop_key: mw.recording_stop_key,
         debug_diagnostics: settings.values.debug_diagnostics,
-        hotkey_warning: i18n::tr_with(state, "scan.hotkey_unavailable", vec![arg(&stop_key_text)]),
         hotkey_available: scan.hotkey_available,
         focused: mw.focused,
         summary_count: 0,
-        category_count: scan.progress.category_count,
         total: 0,
         owned: 0,
         elapsed: 0,
@@ -432,21 +406,7 @@ fn build_view(state: &AppState) -> View {
     }
 
     if let Some(last) = mode_outcome {
-        view.warning = i18n::tr_error(state, &last.warning);
-        if !last.warning.is_empty() {
-            let mut parts = Vec::new();
-            let head = i18n::text_message(i18n::current(state), &last.warning.message);
-            if !head.is_empty() {
-                parts.push(head);
-            }
-            for rel in &last.warning.related {
-                let text = i18n::text_message(i18n::current(state), &rel.message);
-                if !text.is_empty() {
-                    parts.push(text);
-                }
-            }
-            view.warning_summary = parts.join("\n");
-        }
+        view.warning = i18n::tr_user_error(state, &last.warning);
         view.completed_seconds = last.elapsed_seconds;
         view.summary_count = last.summaries.len() as i32;
         for summary in &last.summaries {
@@ -468,7 +428,7 @@ fn failed(state: &AppState, err: Error) {
         mw.hwnd
     };
     let text = to_wide(&i18n::tr_error(state, &err));
-    let title = to_wide(&i18n::tr(state, "error.ui.update_title"));
+    let title = to_wide(&i18n::tr(state, "app.name"));
     unsafe {
         MessageBoxW(
             Some(hwnd),
@@ -481,14 +441,26 @@ fn failed(state: &AppState, err: Error) {
 }
 
 fn command(state: &AppState, id: Action) {
-    if state.main_window.borrow().closing {
-        return;
+    {
+        let mw = state.main_window.borrow();
+        if mw.closing || (id == Action::Settings && mw.page == Page::Settings) {
+            return;
+        }
     }
     if id != Action::StopKey {
         cancel_stop_key_recording(state);
     }
 
     match id {
+        Action::Minimize => {
+            let hwnd = state.main_window.borrow().hwnd;
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            return;
+        }
+        Action::Close => {
+            close(state);
+            return;
+        }
         Action::Primary => {
             let phase = state.scan.borrow().phase;
             if scan::running(state) {
@@ -532,8 +504,8 @@ fn command(state: &AppState, id: Action) {
         Action::Save => {
             result::save(state);
         }
-        Action::Theme => {
-            if let Err(err) = settings::cycle_theme(state) {
+        Action::SetTheme(choice) => {
+            if let Err(err) = settings::set_theme(state, choice.as_str()) {
                 failed(state, err);
                 return;
             }
@@ -541,8 +513,14 @@ fn command(state: &AppState, id: Action) {
         Action::Language => {
             settings::toggle_language(state);
         }
+        Action::Website => {
+            settings::open_website(state);
+        }
         Action::Repository => {
             settings::open_repository(state);
+        }
+        Action::ReportIssue => {
+            settings::open_issues(state);
         }
         Action::StopKey if !scan::running(state) => {
             let mut mw = state.main_window.borrow_mut();
@@ -556,7 +534,12 @@ fn command(state: &AppState, id: Action) {
             catalog_update::start_force(state);
         }
         Action::OpenReleases => {
-            catalog_update::open_releases(state);
+            let req = state.main_window.borrow().view.exe_update_required.clone();
+            if let Some(req) = req {
+                catalog_update::prompt_exe_update(state, &req);
+            } else {
+                catalog_update::open_releases(state);
+            }
         }
         _ => {}
     }
@@ -645,6 +628,30 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
     }
 
     match message {
+        WM_NCCALCSIZE => {
+            // Remove the OS caption bar so DirectComposition owns the full 544x368 surface.
+            if wparam.0 != 0 {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                let mw = state.main_window.borrow();
+                let scale = 96.0 / mw.dpi as f32;
+                let lx = pt.x as f32 * scale;
+                let ly = pt.y as f32 * scale;
+                if ly >= 0.0 && ly < TITLEBAR_HEIGHT && !mw.layout.is_titlebar_button(lx, ly) {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
         WM_CREATE => {
             let msg = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
             let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -799,17 +806,17 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             if vk == VK_TAB.0 {
                 let changed = {
                     let mut mw = state.main_window.borrow_mut();
-                    let available: Vec<(Action, f32, f32)> = mw
+                    let available: Vec<Action> = mw
                         .buttons
                         .buttons
                         .iter()
                         .filter(|b| b.spec.enabled)
-                        .map(|b| (b.spec.action, b.spec.bounds.top, b.spec.bounds.bottom))
+                        .map(|b| b.spec.action)
                         .collect();
                     if available.is_empty() {
                         false
                     } else {
-                        let current_idx = available.iter().position(|&(a, _, _)| a == mw.focused);
+                        let current_idx = available.iter().position(|&a| a == mw.focused);
                         let backwards =
                             (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
                         let count = available.len();
@@ -823,28 +830,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                             }
                             Some(idx) => (idx + if backwards { count - 1 } else { 1 }) % count,
                         };
-                        let (action, top, bottom) = available[next_idx];
-                        mw.focused = action;
-                        if matches!(
-                            action,
-                            Action::Theme
-                                | Action::Language
-                                | Action::StopKey
-                                | Action::DebugDiagnostics
-                                | Action::RefreshCatalog
-                                | Action::Primary
-                                | Action::SelectMode(_)
-                        ) {
-                            let vp = mw.layout.scroll_viewport;
-                            if top < vp.top {
-                                mw.scroll_y = (mw.scroll_y + top - vp.top).max(0.0);
-                            }
-                            if bottom > vp.bottom {
-                                mw.scroll_y =
-                                    (mw.scroll_y + bottom - vp.bottom).min(mw.layout.max_scroll());
-                            }
-                            mw.redraw = true;
-                        }
+                        mw.focused = available[next_idx];
                         true
                     }
                 };
@@ -916,7 +902,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 mw.wheel_delta %= WHEEL_DELTA as i32;
                 let previous = mw.scroll_y;
                 let max_scroll = mw.layout.max_scroll();
-                mw.scroll_y = (previous - steps as f32 * 56.0).clamp(0.0, max_scroll);
+                mw.scroll_y = (previous - steps as f32 * 54.0).clamp(0.0, max_scroll);
                 if mw.scroll_y != previous {
                     mw.redraw = true;
                     true
@@ -944,39 +930,36 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         }
         WM_GETMINMAXINFO => {
             let dpi = state.main_window.borrow().dpi;
-            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            let minimum = outer_rect(520, 408, dpi);
-            info.ptMinTrackSize.x = minimum.right - minimum.left;
-            info.ptMinTrackSize.y = minimum.bottom - minimum.top;
+            let (mut w, mut h) = window_size_for_dpi(dpi);
             let mut monitor = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             if unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
-                info.ptMinTrackSize.x = info
-                    .ptMinTrackSize
-                    .x
-                    .min(monitor.rcWork.right - monitor.rcWork.left);
-                info.ptMinTrackSize.y = info
-                    .ptMinTrackSize
-                    .y
-                    .min(monitor.rcWork.bottom - monitor.rcWork.top);
+                w = w.min(monitor.rcWork.right - monitor.rcWork.left);
+                h = h.min(monitor.rcWork.bottom - monitor.rcWork.top);
             }
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize.x = w;
+            info.ptMinTrackSize.y = h;
+            info.ptMaxTrackSize.x = w;
+            info.ptMaxTrackSize.y = h;
             LRESULT(0)
         }
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
             state.main_window.borrow_mut().dpi = new_dpi;
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            let (w, h) = window_size_for_dpi(new_dpi);
             let _ = unsafe {
                 SetWindowPos(
                     hwnd,
                     None,
                     suggested.left,
                     suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    w,
+                    h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
@@ -1026,19 +1009,24 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             if active_or_joining {
                 scan::consume_updates(state);
             } else {
-                let should_probe = {
+                let (game_valid, should_probe) = {
                     let mw = state.main_window.borrow();
                     let win = state.window.borrow();
                     let phase = state.scan.borrow().phase;
-                    mw.page == Page::Main
+                    let valid = win
+                        .game
+                        .is_some_and(|h| unsafe { IsWindow(Some(h)) }.as_bool());
+                    let probe = mw.page == Page::Main
                         && phase == scan::Phase::Ready
-                        && !win
-                            .game
-                            .is_some_and(|h| unsafe { IsWindow(Some(h)) }.as_bool())
+                        && !valid
                         && mw
                             .last_auto_probe
-                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+                    (valid, probe)
                 };
+                if !game_valid {
+                    state.window.borrow_mut().game = None;
+                }
                 if should_probe {
                     let found = window::find(None, window::GAME_EXECUTABLE).ok();
                     state.window.borrow_mut().game = found;
@@ -1123,9 +1111,9 @@ unsafe extern "system" fn window_proc(
                 (i18n::system_language(), Some(hwnd))
             };
             let err = if detail.is_empty() {
-                error("error.ui.exception")
+                error("error.unexpected")
             } else {
-                with_detail(error("error.ui.exception"), detail)
+                with_detail(error("error.unexpected"), detail)
             };
             let text = to_wide(&i18n::text_error(language, &err));
             unsafe {
@@ -1166,26 +1154,20 @@ pub fn update_theme(state: &AppState) -> Result<(), Error> {
     let colors = theme::resolve(state);
 
     let main_hwnd = state.main_window.borrow().hwnd;
-    let main_material = backdrop::apply(main_hwnd, &colors, false);
+    backdrop::apply(main_hwnd, &colors, false);
 
     let status_hwnd = state.status_window.borrow().hwnd;
-    let status_material = if !status_hwnd.0.is_null() {
-        Some(backdrop::apply(status_hwnd, &colors, true))
-    } else {
-        None
-    };
+    if !status_hwnd.0.is_null() {
+        backdrop::apply(status_hwnd, &colors, true);
+    }
 
     {
         let mut mw = state.main_window.borrow_mut();
-        mw.material = main_material;
         mw.redraw = true;
         mw.repaint_buttons = true;
     }
     {
         let mut sw = state.status_window.borrow_mut();
-        if let Some(m) = status_material {
-            sw.material = m;
-        }
         sw.redraw = true;
         sw.repaint_buttons = true;
     }
@@ -1233,9 +1215,12 @@ pub fn refresh(state: &AppState) {
                 || mw.view.mode != next.mode
                 || mw.view.phase != next.phase
                 || mw.view.hotkey_available != next.hotkey_available
+                || mw.view.recording_stop_key != next.recording_stop_key
                 || mw.view.has_success != next.has_success
                 || mw.view.diagnostic != next.diagnostic
-                || mw.view.warning.is_empty() != next.warning.is_empty()
+                || mw.view.warning != next.warning
+                || (!next.warning.is_empty()
+                    && mw.view.notice.is_empty() != next.notice.is_empty())
                 || mw.view.summary_count != next.summary_count
                 || mw.view.language_label != next.language_label
                 || mw.view.exe_update_required.is_some() != next.exe_update_required.is_some()
@@ -1256,8 +1241,8 @@ pub fn refresh(state: &AppState) {
 }
 
 pub fn create(state: &AppState) -> Result<(), Error> {
-    let instance =
-        unsafe { GetModuleHandleW(None) }.map_err(|_| error("error.ui.register_main"))?;
+    let instance = unsafe { GetModuleHandleW(None) }
+        .map_err(|_| with_detail(error("error.unexpected"), "GetModuleHandleW"))?;
 
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -1270,13 +1255,14 @@ pub fn create(state: &AppState) -> Result<(), Error> {
         ..Default::default()
     };
     if unsafe { RegisterClassExW(&wc) } == 0 {
-        return Err(error("error.ui.register_main"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "RegisterClassExW(main)",
+        ));
     }
 
     let dpi = unsafe { GetDpiForSystem() };
-    let rect = outer_rect(560, 456, dpi);
-    let mut width = rect.right - rect.left;
-    let mut height = rect.bottom - rect.top;
+    let (mut width, mut height) = window_size_for_dpi(dpi);
 
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -1288,13 +1274,13 @@ pub fn create(state: &AppState) -> Result<(), Error> {
         height = height.min(monitor.rcWork.bottom - monitor.rcWork.top - 32);
     }
 
-    let title = to_wide(&i18n::tr(state, "app.window_title"));
+    let title = to_wide(&i18n::tr(state, "app.name"));
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_LEFT,
             CLASS_NAME,
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            FIXED_WINDOW_STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width,
@@ -1307,20 +1293,37 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     }
     .map_err(|_| {
         let code = unsafe { GetLastError().0 };
-        error_with("error.ui.create_main", vec![arg(code)])
+        with_detail(
+            error("error.unexpected"),
+            format!("CreateWindowExW(main): {code}"),
+        )
     })?;
 
     if unsafe { ChangeWindowMessageFilterEx(hwnd, ACTIVATE_INSTANCE, MSGFLT_ALLOW, None) }.is_err()
     {
         let code = unsafe { GetLastError().0 };
         return Err(with_detail(
-            error("error.ui.allow_activation"),
+            error("error.unexpected"),
             format!("ChangeWindowMessageFilterEx: {code}"),
         ));
     }
 
+    // Trigger WM_NCCALCSIZE before initial show so the custom titlebar covers the full window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+
     state.main_window.borrow_mut().catalog_status = scan::catalog::inspect_metadata();
     update_theme(state)?;
+    layout::update(state);
     refresh(state);
     Ok(())
 }
@@ -1338,8 +1341,8 @@ pub fn activate_existing() -> Result<(), Error> {
     if unsafe { PostMessageW(Some(hwnd), ACTIVATE_INSTANCE, WPARAM(0), LPARAM(0)) }.is_err() {
         let code = unsafe { GetLastError().0 };
         return Err(with_detail(
-            error("error.startup.activate_existing"),
-            format!("PostMessageW: {code}"),
+            error("error.unexpected"),
+            format!("PostMessageW(activate): {code}"),
         ));
     }
     Ok(())
@@ -1361,7 +1364,7 @@ pub fn update_language(state: &AppState) {
     let main_hwnd = state.main_window.borrow().hwnd;
     let status_hwnd = state.status_window.borrow().hwnd;
 
-    let main_title = to_wide(&i18n::tr(state, "app.window_title"));
+    let main_title = to_wide(&i18n::tr(state, "app.name"));
     let status_title = to_wide(&i18n::tr(state, "app.status_title"));
     let _ = unsafe { SetWindowTextW(main_hwnd, PCWSTR(main_title.as_ptr())) };
     if !status_hwnd.0.is_null() {
@@ -1427,9 +1430,10 @@ pub fn destroy(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::button::ThemeChoice;
     use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SW_SHOWNOACTIVATE, SendMessageW, WM_NCHITTEST, WindowFromPoint,
+        GetWindowRect, SW_SHOWNOACTIVATE, SendMessageW, WindowFromPoint,
     };
 
     fn pack_point(x: i32, y: i32) -> LPARAM {
@@ -1453,15 +1457,29 @@ mod tests {
         assert_eq!(state.main_window.borrow().page, Page::Main);
         assert!(!state.main_window.borrow().graphics_failed);
 
-        // WindowFromPoint on the visible window synchronously sends WM_NCHITTEST.
+        // Verify WM_NCHITTEST returns HTCAPTION on titlebar drag area and HTCLIENT on body.
         let mut rect = RECT::default();
         assert!(unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok());
+        let title_drag = POINT {
+            x: rect.left + 80,
+            y: rect.top + 16,
+        };
+        let hit_title = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack_point(title_drag.x, title_drag.y)),
+            )
+        };
+        assert_eq!(hit_title.0, HTCAPTION as isize);
+
         let center = POINT {
             x: (rect.left + rect.right) / 2,
             y: (rect.top + rect.bottom) / 2,
         };
         let _ = unsafe { WindowFromPoint(center) };
-        unsafe {
+        let hit_body = unsafe {
             SendMessageW(
                 hwnd,
                 WM_NCHITTEST,
@@ -1469,15 +1487,17 @@ mod tests {
                 Some(pack_point(center.x, center.y)),
             )
         };
+        assert_eq!(hit_body.0, HTCLIENT as isize);
 
-        // Click the Settings button via real pointer messages.
-        let (sx, sy) = {
+        // Click the titlebar Settings icon via real pointer messages.
+        let (sx, sy, gear_bounds) = {
             let mw = state.main_window.borrow();
             let scale = mw.dpi as f32 / 96.0;
-            let b = mw.layout.settings;
+            let b = mw.layout.title_settings;
             (
                 ((b.left + b.right) * 0.5 * scale) as i32,
                 ((b.top + b.bottom) * 0.5 * scale) as i32,
+                (b.left, b.top, b.right, b.bottom),
             )
         };
         let lparam = pack_point(sx, sy);
@@ -1488,18 +1508,61 @@ mod tests {
         }
         assert_eq!(state.main_window.borrow().page, Page::Settings);
 
-        // Repaint Settings page via WM_MOUSEMOVE (needs_paint path) and WM_PAINT.
+        // Clicking the retained gear stays on Settings and cancels any in-progress recording.
+        command(&state, Action::StopKey);
+        assert!(state.main_window.borrow().recording_stop_key);
         unsafe {
             SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(lparam));
-            SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
-        }
-        assert!(!state.main_window.borrow().graphics_failed);
-        assert!(!state.main_window.borrow().closing);
-
-        // Click Back button to return to Main page and repaint.
-        unsafe {
             SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(lparam));
             SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam));
+        }
+        {
+            let mw = state.main_window.borrow();
+            assert_eq!(mw.page, Page::Settings);
+            assert!(!mw.recording_stop_key);
+            let gear = mw
+                .buttons
+                .buttons
+                .iter()
+                .find(|b| b.spec.action == Action::Settings)
+                .expect("retained titlebar gear");
+            let b = gear.spec.bounds;
+            assert_eq!((b.left, b.top, b.right, b.bottom), gear_bounds);
+            assert!(gear.spec.enabled);
+            let back = mw
+                .buttons
+                .buttons
+                .iter()
+                .find(|b| b.spec.action == Action::Back)
+                .expect("settings back button");
+            assert!(back.spec.label.is_empty());
+            let b = back.spec.bounds;
+            assert_eq!((b.right - b.left, b.bottom - b.top), (32.0, 32.0));
+            let first_row = mw.layout.settings_rows[0];
+            assert_eq!(b.left, first_row.left);
+            assert_eq!(mw.layout.subpage_meta.right, first_row.right);
+        }
+
+        // Switch theme via the 3-segment action.
+        command(&state, Action::SetTheme(ThemeChoice::Dark));
+        assert_eq!(state.settings.borrow().values.theme, "dark");
+        assert!(!state.main_window.borrow().graphics_failed);
+
+        // Click Back button to return to Main page and repaint.
+        let (bx, by) = {
+            let mw = state.main_window.borrow();
+            let scale = mw.dpi as f32 / 96.0;
+            let b = mw.layout.back;
+            (
+                ((b.left + b.right) * 0.5 * scale) as i32,
+                ((b.top + b.bottom) * 0.5 * scale) as i32,
+            )
+        };
+        let back_lparam = pack_point(bx, by);
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(back_lparam));
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0)), Some(back_lparam));
+            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(back_lparam));
             SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
         }
         assert_eq!(state.main_window.borrow().page, Page::Main);
@@ -1578,7 +1641,7 @@ mod tests {
         assert_eq!(state.main_window.borrow().view.total, 4214);
         assert_eq!(state.main_window.borrow().view.owned, 500);
 
-        // Verify Ready catalog badge and ExeTooOld header state render cleanly in both locales.
+        // Verify Ready hides the titlebar Update button and ExeTooOld shows it cleanly.
         state.main_window.borrow_mut().catalog_status =
             scan::catalog::CatalogStatus::Ready(scan::catalog::CatalogMetadata {
                 game_version: "3.0.1".to_string(),
@@ -1586,6 +1649,7 @@ mod tests {
                 ..Default::default()
             });
         refresh(&state);
+        assert_eq!(state.main_window.borrow().layout.title_update.right, 0.0);
         unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert!(!state.main_window.borrow().graphics_failed);
 
@@ -1595,16 +1659,14 @@ mod tests {
                 game_version: "3.1.0".to_string(),
             });
         refresh(&state);
-        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
-        assert!(!state.main_window.borrow().graphics_failed);
-
-        i18n::set_language(&state, Language::EnUs);
-        update_language(&state);
+        assert!(
+            state.main_window.borrow().layout.title_update.right
+                > state.main_window.borrow().layout.title_update.left
+        );
         unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert!(!state.main_window.borrow().graphics_failed);
 
         destroy(&state);
-        drop(state);
         unsafe { RoUninitialize() };
     }
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
-use crate::core::{Error, arg, error, error_with, with_detail};
+use crate::core::{Error, error, with_detail};
 use crate::utils::file;
 use crate::utils::string::path_utf8;
 use crate::vision::BgrImage;
@@ -307,9 +307,9 @@ pub fn resolve_catalog_path() -> Result<PathBuf, Error> {
     if path.is_file() {
         return Ok(path);
     }
-    Err(error_with(
-        "error.catalog.missing",
-        vec![arg(path_utf8(&path))],
+    Err(with_detail(
+        error("error.catalog.unavailable"),
+        format!("missing catalog: {}", path_utf8(&path)),
     ))
 }
 
@@ -320,7 +320,7 @@ pub fn load() -> Result<ScanCatalog, Error> {
 
 pub fn load_from_path(path: &Path) -> Result<ScanCatalog, Error> {
     let bytes = fs::read(path)
-        .map_err(|err| with_detail(error("error.catalog.missing"), err.to_string()))?;
+        .map_err(|err| with_detail(error("error.catalog.unavailable"), err.to_string()))?;
     parse_catalog(&bytes)
 }
 
@@ -429,20 +429,21 @@ enum HeaderError {
 }
 
 pub fn exe_too_old_error(req: &ExeUpdateRequirement, current_exe: AppVersion) -> Error {
-    if req.min_version.is_unbounded() {
-        error_with("error.catalog.exe_too_old_generic", vec![arg(current_exe)])
+    let detail = if req.min_version.is_unbounded() {
+        format!("exe_too_old: current={current_exe}")
     } else {
-        error_with(
-            "error.catalog.exe_too_old",
-            vec![arg(req.min_version), arg(current_exe)],
+        format!(
+            "exe_too_old: required={} current={current_exe}",
+            req.min_version
         )
-    }
+    };
+    with_detail(error("error.catalog.exe_too_old"), detail)
 }
 
 pub fn catalog_too_old_error(max_version: AppVersion, current_exe: AppVersion) -> Error {
-    error_with(
-        "error.catalog.catalog_too_old",
-        vec![arg(max_version), arg(current_exe)],
+    with_detail(
+        error("error.catalog.unavailable"),
+        format!("catalog_too_old: max={max_version} current={current_exe}"),
     )
 }
 
@@ -463,13 +464,13 @@ fn parse_header_for_version(
     current_exe: AppVersion,
 ) -> Result<CatalogHeader, HeaderError> {
     if bytes.len() < HEADER_PREFIX_LEN || &bytes[0..4] != MAGIC {
-        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+        return Err(HeaderError::Invalid(error("error.catalog.unavailable")));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
     if version < FORMAT_VERSION {
         return Err(HeaderError::Invalid(with_detail(
-            error("error.catalog.invalid"),
+            error("error.catalog.unavailable"),
             format!("unsupported version {version}"),
         )));
     }
@@ -485,13 +486,13 @@ fn parse_header_for_version(
     }
 
     if bytes.len() < HEADER_FIXED_LEN {
-        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+        return Err(HeaderError::Invalid(error("error.catalog.unavailable")));
     }
     if !min_exe_version.is_unbounded()
         && !max_exe_version.is_unbounded()
         && min_exe_version > max_exe_version
     {
-        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+        return Err(HeaderError::Invalid(error("error.catalog.unavailable")));
     }
 
     let raw_len = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
@@ -503,14 +504,14 @@ fn parse_header_for_version(
         || ver_len > MAX_GAME_VERSION_LEN
         || payload_offset > bytes.len()
     {
-        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+        return Err(HeaderError::Invalid(error("error.catalog.unavailable")));
     }
 
     let game_version = std::str::from_utf8(&bytes[HEADER_FIXED_LEN..payload_offset])
-        .map_err(|_| HeaderError::Invalid(error("error.catalog.invalid")))?
+        .map_err(|_| HeaderError::Invalid(error("error.catalog.unavailable")))?
         .trim();
     if game_version.is_empty() {
-        return Err(HeaderError::Invalid(error("error.catalog.invalid")));
+        return Err(HeaderError::Invalid(error("error.catalog.unavailable")));
     }
 
     if !min_exe_version.is_unbounded() && current_exe < min_exe_version {
@@ -551,7 +552,7 @@ impl<'a> Reader<'a> {
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
         if self.pos + n > self.buf.len() {
-            return Err(error("error.catalog.invalid"));
+            return Err(error("error.catalog.unavailable"));
         }
         let slice = &self.buf[self.pos..self.pos + n];
         self.pos += n;
@@ -607,7 +608,7 @@ fn parse_catalog_for_version(
     let payload: &[u8] = if (header.flags & FLAG_ZLIB) != 0 {
         payload_owned = miniz_oxide::inflate::decompress_to_vec_zlib(encoded).map_err(|err| {
             HeaderError::Invalid(with_detail(
-                error("error.catalog.invalid"),
+                error("error.catalog.unavailable"),
                 format!("{err:?}"),
             ))
         })?;
@@ -618,7 +619,7 @@ fn parse_catalog_for_version(
 
     if payload.len() != header.raw_len {
         return Err(HeaderError::Invalid(with_detail(
-            error("error.catalog.invalid"),
+            error("error.catalog.unavailable"),
             format!("length mismatch: {} != {}", payload.len(), header.raw_len),
         )));
     }
@@ -644,7 +645,7 @@ fn parse_payload(payload: &[u8], meta: CatalogMetadata) -> Result<ScanCatalog, E
         || q_w == 0
         || q_h == 0
     {
-        return Err(error("error.catalog.invalid"));
+        return Err(error("error.catalog.unavailable"));
     }
 
     let mut digits: [Vec<u8>; 10] = std::array::from_fn(|_| Vec::new());
@@ -740,20 +741,20 @@ fn parse_payload(payload: &[u8], meta: CatalogMetadata) -> Result<ScanCatalog, E
     for cat in &rejuv_categories {
         for it in &cat.items {
             if it.icon_idx >= icon_pool.len() {
-                return Err(error("error.catalog.invalid"));
+                return Err(error("error.catalog.unavailable"));
             }
         }
     }
     for suit in &suits {
         for comp in &suit.comps {
             if comp.icon_idx >= icon_pool.len() {
-                return Err(error("error.catalog.invalid"));
+                return Err(error("error.catalog.unavailable"));
             }
         }
     }
     for it in rare_pieces.iter().chain(&aromas).chain(&momo_cloaks) {
         if it.icon_idx >= icon_pool.len() {
-            return Err(error("error.catalog.invalid"));
+            return Err(error("error.catalog.unavailable"));
         }
     }
 

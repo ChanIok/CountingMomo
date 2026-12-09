@@ -17,34 +17,41 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::core::{AppState, Error, arg, error, error_with, with_detail};
+use crate::core::{AppState, Error, error, with_detail};
+
+/// Corner radii for app-drawn surfaces, in DIPs.
+pub mod radius {
+    pub const SURFACE: f32 = 6.0;
+    pub const CONTAINER: f32 = 6.0;
+    pub const CONTROL: f32 = 4.0;
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Palette {
     pub dark: bool,
     pub high_contrast: bool,
-    pub transparency: bool,
-    pub background: D2D1_COLOR_F,
-    pub card: D2D1_COLOR_F,
+    pub canvas: D2D1_COLOR_F,
+    pub island: D2D1_COLOR_F,
+    pub sub: D2D1_COLOR_F,
+    pub tab_active: D2D1_COLOR_F,
+    pub segment_selected: D2D1_COLOR_F,
+    pub hover_island: D2D1_COLOR_F,
+    pub hover_canvas: D2D1_COLOR_F,
+    pub pressed: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
     pub muted: D2D1_COLOR_F,
-    pub line: D2D1_COLOR_F,
+    pub subtle: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
     pub accent_hover: D2D1_COLOR_F,
     pub accent_pressed: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
-    pub secondary: D2D1_COLOR_F,
-    pub secondary_hover: D2D1_COLOR_F,
-    pub secondary_pressed: D2D1_COLOR_F,
-    pub secondary_border: D2D1_COLOR_F,
-    pub secondary_text: D2D1_COLOR_F,
-    pub soft: D2D1_COLOR_F,
-    pub soft_hover: D2D1_COLOR_F,
-    pub soft_pressed: D2D1_COLOR_F,
-    pub track: D2D1_COLOR_F,
-    pub selected_border: D2D1_COLOR_F,
+    pub warn_bg: D2D1_COLOR_F,
+    pub warn_fg: D2D1_COLOR_F,
+    pub danger_bg: D2D1_COLOR_F,
+    pub danger_fg: D2D1_COLOR_F,
+    pub close_hover: D2D1_COLOR_F,
+    pub close_pressed: D2D1_COLOR_F,
     pub scrollbar: D2D1_COLOR_F,
-    pub danger: D2D1_COLOR_F,
 }
 
 struct NotificationTarget {
@@ -69,15 +76,6 @@ const fn rgb_hex(hex: u32) -> D2D1_COLOR_F {
     let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
     let b = (hex & 0xFF) as f32 / 255.0;
     rgba(r, g, b, 1.0)
-}
-
-fn blend(base: D2D1_COLOR_F, tint: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
-    rgba(
-        base.r + (tint.r - base.r) * t,
-        base.g + (tint.g - base.g) * t,
-        base.b + (tint.b - base.b) * t,
-        1.0,
-    )
 }
 
 fn from_colorref(value: u32) -> D2D1_COLOR_F {
@@ -162,8 +160,12 @@ fn apply_accent(colors: &mut Palette, settings: &UISettings) -> windows::core::R
 }
 
 pub fn initialize(state: &AppState) -> Result<(), Error> {
-    let settings = UISettings::new()
-        .map_err(|err| with_detail(error("error.theme.initialize_failed"), err.message()))?;
+    let settings = UISettings::new().map_err(|err| {
+        with_detail(
+            error("error.unexpected"),
+            format!("UISettings::new: {}", err.message()),
+        )
+    })?;
     state.theme.borrow_mut().settings = Some(settings);
     refresh(state)
 }
@@ -179,7 +181,7 @@ pub fn watch(state: &AppState, target: HWND, message: u32) -> Result<(), Error> 
         .borrow()
         .settings
         .clone()
-        .ok_or_else(|| error("error.theme.watch_failed"))?;
+        .ok_or_else(|| with_detail(error("error.unexpected"), "theme settings missing"))?;
     let handler = TypedEventHandler::new(move |_, _| {
         let guard = cb_target.lock().unwrap();
         if guard.hwnd != 0 {
@@ -188,9 +190,12 @@ pub fn watch(state: &AppState, target: HWND, message: u32) -> Result<(), Error> 
         }
         Ok(())
     });
-    let token = settings
-        .ColorValuesChanged(&handler)
-        .map_err(|err| with_detail(error("error.theme.watch_failed"), err.message()))?;
+    let token = settings.ColorValuesChanged(&handler).map_err(|err| {
+        with_detail(
+            error("error.unexpected"),
+            format!("ColorValuesChanged: {}", err.message()),
+        )
+    })?;
 
     {
         let mut theme = state.theme.borrow_mut();
@@ -201,7 +206,10 @@ pub fn watch(state: &AppState, target: HWND, message: u32) -> Result<(), Error> 
     if unsafe { PostMessageW(Some(target), message, WPARAM(0), LPARAM(0)) }.is_err() {
         let code = unsafe { GetLastError().0 };
         shutdown(state);
-        return Err(error_with("error.theme.notify_failed", vec![arg(code)]));
+        return Err(with_detail(
+            error("error.unexpected"),
+            format!("theme PostMessageW: {code}"),
+        ));
     }
     Ok(())
 }
@@ -242,74 +250,83 @@ pub fn refresh(state: &AppState) -> Result<(), Error> {
     let mut result = Palette {
         dark,
         high_contrast,
-        transparency: !high_contrast && personalize_dword(w!("EnableTransparency"), 1) != 0,
-        background: rgb_hex(if dark { 0x191919 } else { 0xEFEFEF }),
-        card: rgb_hex(if dark { 0x272727 } else { 0xFFFFFF }),
-        text: rgb_hex(if dark { 0xECECEC } else { 0x1B1B1B }),
-        muted: rgb_hex(if dark { 0x9D9D9D } else { 0x6B6B6B }),
-        line: rgb_hex(if dark { 0x3D3D3D } else { 0xE5E5E5 }),
-        secondary: rgb_hex(if dark { 0x373737 } else { 0xFFFFFF }),
-        secondary_hover: rgb_hex(if dark { 0x3F3F3F } else { 0xF7F7F7 }),
-        secondary_pressed: rgb_hex(if dark { 0x323232 } else { 0xEEEEEE }),
-        secondary_border: rgb_hex(if dark { 0x606060 } else { 0xD1D1D1 }),
-        secondary_text: rgb_hex(if dark { 0xECECEC } else { 0x1B1B1B }),
-        soft: rgb_hex(if dark { 0x313131 } else { 0xF2F2F2 }),
-        soft_hover: if dark {
-            rgba(1.0, 1.0, 1.0, 0.08)
+        canvas: rgb_hex(if dark { 0x111316 } else { 0xF1F2F5 }),
+        island: rgb_hex(if dark { 0x181B20 } else { 0xFFFFFF }),
+        sub: rgb_hex(if dark { 0x1F232A } else { 0xF4F5F8 }),
+        tab_active: rgb_hex(if dark { 0x262B34 } else { 0xECEEF3 }),
+        segment_selected: rgb_hex(if dark { 0x353C48 } else { 0xFFFFFF }),
+        hover_island: rgb_hex(if dark { 0x22262E } else { 0xF3F4F7 }),
+        hover_canvas: if dark {
+            rgba(1.0, 1.0, 1.0, 0.07)
         } else {
             rgba(0.0, 0.0, 0.0, 0.05)
         },
-        soft_pressed: if dark {
+        pressed: if dark {
             rgba(1.0, 1.0, 1.0, 0.12)
         } else {
             rgba(0.0, 0.0, 0.0, 0.09)
         },
-        track: rgb_hex(if dark { 0x1E1E1E } else { 0xF2F2F2 }),
-        scrollbar: if dark {
-            rgba(1.0, 1.0, 1.0, 0.28)
+        text: rgb_hex(if dark { 0xF3F4F6 } else { 0x111317 }),
+        muted: rgb_hex(if dark { 0x9CA3AF } else { 0x6B7280 }),
+        subtle: rgb_hex(if dark { 0x6B7280 } else { 0x9CA3AF }),
+        warn_bg: if dark {
+            rgba(245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0, 0.14)
         } else {
-            rgba(0.0, 0.0, 0.0, 0.24)
+            rgb_hex(0xFEF5E7)
         },
-        danger: rgb_hex(if dark { 0xF85149 } else { 0xC72E0F }),
+        warn_fg: rgb_hex(if dark { 0xFBBF24 } else { 0x9A5B00 }),
+        danger_bg: if dark {
+            rgba(248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 0.14)
+        } else {
+            rgb_hex(0xFDECEC)
+        },
+        danger_fg: rgb_hex(if dark { 0xF87171 } else { 0xB42318 }),
+        close_hover: rgb_hex(0xC42B1C),
+        close_pressed: rgb_hex(0xA62417),
+        scrollbar: if dark {
+            rgba(1.0, 1.0, 1.0, 0.24)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.20)
+        },
         ..Default::default()
     };
 
     if high_contrast {
-        result.background = from_colorref(unsafe { GetSysColor(COLOR_WINDOW) });
-        result.card = result.background;
+        result.canvas = from_colorref(unsafe { GetSysColor(COLOR_WINDOW) });
+        result.island = result.canvas;
+        result.sub = from_colorref(unsafe { GetSysColor(COLOR_BTNFACE) });
+        result.tab_active = from_colorref(unsafe { GetSysColor(COLOR_HIGHLIGHT) });
+        result.segment_selected = result.tab_active;
+        result.hover_island = result.sub;
+        result.hover_canvas = result.sub;
+        result.pressed = result.sub;
         result.text = from_colorref(unsafe { GetSysColor(COLOR_WINDOWTEXT) });
         result.muted = result.text;
-        result.line = result.text;
+        result.subtle = result.text;
         result.accent = from_colorref(unsafe { GetSysColor(COLOR_HIGHLIGHT) });
         result.accent_hover = result.accent;
         result.accent_pressed = result.accent;
         result.accent_text = from_colorref(unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) });
-        result.secondary = from_colorref(unsafe { GetSysColor(COLOR_BTNFACE) });
-        result.secondary_hover = result.secondary;
-        result.secondary_pressed = result.secondary;
-        result.secondary_border = from_colorref(unsafe { GetSysColor(COLOR_BTNTEXT) });
-        result.secondary_text = result.secondary_border;
-        result.soft = from_colorref(unsafe { GetSysColor(COLOR_BTNFACE) });
-        result.soft_hover = result.soft;
-        result.soft_pressed = result.soft;
-        result.track = result.soft;
-        result.selected_border = result.accent;
+        result.warn_bg = result.sub;
+        result.warn_fg = from_colorref(unsafe { GetSysColor(COLOR_BTNTEXT) });
+        result.danger_bg = result.sub;
+        result.danger_fg = result.text;
+        result.close_hover = result.accent;
+        result.close_pressed = result.accent;
         result.scrollbar = result.text;
-        result.danger = result.text;
     } else {
         let settings = state
             .theme
             .borrow()
             .settings
             .clone()
-            .ok_or_else(|| error("error.theme.read_failed"))?;
-        apply_accent(&mut result, &settings)
-            .map_err(|err| with_detail(error("error.theme.read_failed"), err.message()))?;
-        result.selected_border = blend(
-            result.secondary_border,
-            result.accent,
-            if dark { 0.48 } else { 0.42 },
-        );
+            .ok_or_else(|| with_detail(error("error.unexpected"), "theme settings missing"))?;
+        apply_accent(&mut result, &settings).map_err(|err| {
+            with_detail(
+                error("error.unexpected"),
+                format!("apply_accent: {}", err.message()),
+            )
+        })?;
     }
 
     state.theme.borrow_mut().colors = result;

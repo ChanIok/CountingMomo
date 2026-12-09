@@ -2,7 +2,7 @@ pub mod vision;
 
 use std::time::{Duration, Instant};
 
-use crate::core::{Error, Message, error, message};
+use crate::core::{Error, error, with_detail};
 use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::layout;
 use crate::features::scan::pages::vision::{
@@ -70,11 +70,11 @@ fn wait_page(
         ctx.session.pages.category_frame.clone()
     };
     let mut require_change = false;
-    let mut stage: Message = message(if previous.is_some() {
-        "scan.wait.scroll_response"
+    let mut stage: &'static str = if previous.is_some() {
+        "waiting_scroll_response"
     } else {
-        "scan.wait.first_frame"
-    });
+        "waiting_first_frame"
+    };
     let mut last_error: Option<Error> = None;
 
     while Instant::now() < deadline {
@@ -96,11 +96,11 @@ fn wait_page(
         let frame = match frame {
             Ok(frame) => frame,
             Err(mut err) => {
-                err.related.push(Error {
-                    message: stage,
-                    detail: String::new(),
-                    related: Vec::new(),
-                });
+                if err.detail.is_empty() {
+                    err.detail = stage.to_string();
+                } else {
+                    err.detail = format!("{} ({stage})", err.detail);
+                }
                 if let Some(last) = last_error {
                     err.related.push(last);
                 }
@@ -124,16 +124,19 @@ fn wait_page(
             let matched = locate_anchor(&frame.bgr, anchor, layout, bottom.at_bottom);
             if !matched.valid {
                 last_error = None;
-                stage = message("scan.wait.anchor");
+                stage = "waiting_anchor";
                 continue;
             }
             if matched.displacement < -1 {
-                return Err(error("error.scan.anchor_wrong_direction"));
+                return Err(with_detail(
+                    error("error.scan.interrupted"),
+                    format!("anchor_wrong_direction: {}", matched.displacement),
+                ));
             }
             displacement = matched.displacement.max(0);
             if displacement <= 1 && !bottom.at_bottom {
                 last_error = None;
-                stage = message("scan.wait.scroll_response");
+                stage = "waiting_scroll_response";
                 continue;
             }
         }
@@ -152,7 +155,7 @@ fn wait_page(
         ) {
             Ok(page) => page,
             Err(err) => {
-                stage = message("scan.wait.readable_cards");
+                stage = "waiting_readable_cards";
                 last_error = Some(err);
                 continue;
             }
@@ -164,7 +167,10 @@ fn wait_page(
                 (page.rows[0].y - prev.rows[0].y + displacement) as f64 / layout.row_step as f64;
             advance = value.round() as i32;
             if advance < 0 || (value - advance as f64).abs() > GRID_ROW_TOLERANCE {
-                return Err(error("error.scan.grid_displacement_mismatch"));
+                return Err(with_detail(
+                    error("error.scan.interrupted"),
+                    format!("grid_displacement_mismatch: value={value:.3} advance={advance}"),
+                ));
             }
         }
 
@@ -175,12 +181,10 @@ fn wait_page(
         });
     }
 
-    let mut err = error("error.scan.sample_timeout");
-    err.related.push(Error {
-        message: stage,
-        detail: String::new(),
-        related: Vec::new(),
-    });
+    let mut err = with_detail(
+        error("error.scan.interrupted"),
+        format!("sample_timeout ({stage})"),
+    );
     if let Some(last) = last_error {
         err.related.push(last);
     }
@@ -236,10 +240,13 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
             break;
         }
         if target_pixels <= 0 {
-            return Err(error("error.scan.insufficient_overlap"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                "insufficient_overlap",
+            ));
         }
         if index > MAX_SCROLLS {
-            return Err(error("error.scan.scroll_limit"));
+            return Err(with_detail(error("error.scan.interrupted"), "scroll_limit"));
         }
 
         window::check(&ctx.control, &target, true)?;
@@ -275,11 +282,17 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
             && ((obs.displacement as f64) - (notches as f64) * plan.pixels_per_notch).abs()
                 > layout.row_step as f64
         {
-            return Err(error("error.scan.calibration_mismatch"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                "calibration_mismatch",
+            ));
         }
         if calibrating && !obs.page.bottom.at_bottom {
             if obs.displacement <= 1 {
-                return Err(error("error.scan.insufficient_calibration"));
+                return Err(with_detail(
+                    error("error.scan.interrupted"),
+                    "insufficient_calibration",
+                ));
             }
             plan.pixels_per_notch = obs.displacement as f64 / notches as f64;
             plan.page_notches = ((target_pixels as f64 / plan.pixels_per_notch).floor() as i32)
@@ -289,7 +302,10 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
         let current_start = ctx.session.pages.category.previous_start + obs.advance as usize;
         let accepted_rows = ctx.session.pages.category.accepted_rows;
         if current_start > accepted_rows {
-            return Err(error("error.scan.uncovered_rows"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                format!("uncovered_rows: start={current_start} accepted={accepted_rows}"),
+            ));
         }
 
         let first_new = accepted_rows.saturating_sub(current_start);

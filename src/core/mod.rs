@@ -6,6 +6,4 @@ pub mod shutdown;
 pub mod startup;
 
 pub use app_state::AppState;
-pub use message::{
-    Error, Message, arg, error, error_with, message, message_with, text_key, with_detail,
-};
+pub use message::{Error, arg, error, error_with, message_with, text_key, with_detail};

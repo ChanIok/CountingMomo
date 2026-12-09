@@ -20,10 +20,12 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
+use windows::Win32::UI::Controls::{
+    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
+    TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows::core::{PCWSTR, w};
 
 use crate::core::{AppState, Error, arg, error, i18n, message_with, with_detail};
@@ -212,7 +214,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&temp);
         return Err(with_detail(
-            error("error.file.write_failed"),
+            error("error.storage.write_failed"),
             err.to_string(),
         ));
     }
@@ -231,7 +233,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         let code = unsafe { GetLastError().0 };
         let _ = fs::remove_file(&temp);
         return Err(with_detail(
-            error("error.file.write_failed"),
+            error("error.storage.write_failed"),
             format!("MoveFileExW: {code}"),
         ));
     }
@@ -240,7 +242,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 
 fn save_cache_meta(data_dir: &Path, meta: &CacheMeta) -> Result<(), Error> {
     let json = serde_json::to_string(meta)
-        .map_err(|err| with_detail(error("error.file.write_failed"), err.to_string()))?;
+        .map_err(|err| with_detail(error("error.storage.write_failed"), err.to_string()))?;
     atomic_write_bytes(&data_dir.join(CATALOG_META_FILE), json.as_bytes())
 }
 
@@ -369,7 +371,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl, Error> {
         (false, r)
     } else {
         return Err(with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             "unsupported URL scheme",
         ));
     };
@@ -384,7 +386,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl, Error> {
         Some((h, p)) if !h.is_empty() && !p.is_empty() => {
             let port = p
                 .parse::<u16>()
-                .map_err(|_| with_detail(error("error.catalog.update_failed"), "invalid port"))?;
+                .map_err(|_| with_detail(error("error.network.update_failed"), "invalid port"))?;
             (h.to_string(), port)
         }
         _ => (authority.to_string(), default_port),
@@ -392,7 +394,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl, Error> {
 
     if host.is_empty() {
         return Err(with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             "empty URL host",
         ));
     }
@@ -412,7 +414,7 @@ impl WinHttpHandle {
         if raw.is_null() {
             let code = unsafe { GetLastError().0 };
             return Err(with_detail(
-                error("error.catalog.update_failed"),
+                error("error.network.update_failed"),
                 format!("{op}: {code}"),
             ));
         }
@@ -456,7 +458,7 @@ fn add_request_header(req: &WinHttpHandle, header: &str) -> Result<(), Error> {
     }
     .map_err(|err| {
         with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("WinHttpAddRequestHeaders: {}", err.code().0 as u32),
         )
     })
@@ -576,7 +578,7 @@ fn http_get(
     unsafe { WinHttpSendRequest(req.raw(), None, None, 0, 0, 0) }.map_err(|_| {
         let code = unsafe { GetLastError().0 };
         with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("WinHttpSendRequest: {code}"),
         )
     })?;
@@ -584,7 +586,7 @@ fn http_get(
     unsafe { WinHttpReceiveResponse(req.raw(), std::ptr::null_mut()) }.map_err(|_| {
         let code = unsafe { GetLastError().0 };
         with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("WinHttpReceiveResponse: {code}"),
         )
     })?;
@@ -605,7 +607,7 @@ fn http_get(
     .map_err(|_| {
         let code = unsafe { GetLastError().0 };
         with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("WinHttpQueryHeaders(status): {code}"),
         )
     })?;
@@ -621,7 +623,7 @@ fn http_get(
     }
     if status != 200 {
         return Err(with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("HTTP {status}"),
         ));
     }
@@ -632,7 +634,7 @@ fn http_get(
         && cl > MAX_CATALOG_BYTES as u64
     {
         return Err(with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("response too large: {cl} bytes"),
         ));
     }
@@ -659,7 +661,7 @@ fn http_get(
         .map_err(|_| {
             let code = unsafe { GetLastError().0 };
             with_detail(
-                error("error.catalog.update_failed"),
+                error("error.network.update_failed"),
                 format!("WinHttpReadData: {code}"),
             )
         })?;
@@ -668,7 +670,7 @@ fn http_get(
         }
         if body.len() + bytes_read as usize > MAX_CATALOG_BYTES {
             return Err(with_detail(
-                error("error.catalog.update_failed"),
+                error("error.network.update_failed"),
                 "response exceeded size limit",
             ));
         }
@@ -679,7 +681,7 @@ fn http_get(
         && body.len() as u64 != cl
     {
         return Err(with_detail(
-            error("error.catalog.update_failed"),
+            error("error.network.update_failed"),
             format!("incomplete download: {} / {} bytes", body.len(), cl),
         ));
     }
@@ -951,7 +953,7 @@ fn start_check(state: &AppState, force: bool) {
                     updater.checking = false;
                     if force {
                         updater.feedback = Feedback::Failed(with_detail(
-                            error("error.catalog.update_failed"),
+                            error("error.network.update_failed"),
                             err.to_string(),
                         ));
                     }
@@ -984,7 +986,7 @@ fn ensure_catalog_for_scan_with(
     cancel: &AtomicBool,
 ) -> Result<ScanCatalog, Error> {
     let Some(_permit) = DownloadPermit::acquire(cancel) else {
-        return Err(error("error.scan.cancelled"));
+        return Err(error("scan.stopped"));
     };
 
     let catalog_path = data_dir.join("catalog.bin");
@@ -995,7 +997,7 @@ fn ensure_catalog_for_scan_with(
 
     let outcome = run_check_locked(url, data_dir, unix_now(), true, current_exe, cancel);
     if cancel.load(Ordering::Acquire) {
-        return Err(error("error.scan.cancelled"));
+        return Err(error("scan.stopped"));
     }
 
     match outcome {
@@ -1060,13 +1062,14 @@ pub fn open_releases(state: &AppState) {
         )
     };
     if (result.0 as isize) <= 32 {
-        main_window::notify(state, error("error.app.open_releases"));
+        main_window::notify(state, error("error.open_failed"));
     }
 }
 
-fn prompt_exe_update(state: &AppState, req: &ExeUpdateRequirement) {
+pub fn prompt_exe_update(state: &AppState, req: &ExeUpdateRequirement) {
     let current = AppVersion::current();
-    let title = to_wide(&i18n::tr(state, "catalog.update_prompt_title"));
+    let app_name = to_wide(&i18n::tr(state, "app.name"));
+    let instruction = to_wide(&i18n::tr(state, "catalog.update_prompt_title"));
     let body_text = if req.min_version.is_unbounded() {
         i18n::tr_with(
             state,
@@ -1086,17 +1089,44 @@ fn prompt_exe_update(state: &AppState, req: &ExeUpdateRequirement) {
             vec![arg(&req.game_version), arg(req.min_version), arg(current)],
         )
     };
-    let body = to_wide(&body_text);
+    let content = to_wide(&body_text);
+    let download_label = to_wide(&i18n::tr(state, "action.open_releases"));
+    let later_label = to_wide(&i18n::tr(state, "action.later"));
+
+    const ID_DOWNLOAD: i32 = 1001;
+    const ID_LATER: i32 = 1002;
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_DOWNLOAD,
+            pszButtonText: PCWSTR(download_label.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_LATER,
+            pszButtonText: PCWSTR(later_label.as_ptr()),
+        },
+    ];
+
     let hwnd = state.main_window.borrow().hwnd;
-    let choice = unsafe {
-        MessageBoxW(
-            if hwnd.0.is_null() { None } else { Some(hwnd) },
-            PCWSTR(body.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONWARNING,
-        )
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: hwnd,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+        pszWindowTitle: PCWSTR(app_name.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: PCWSTR(instruction.as_ptr()),
+        pszContent: PCWSTR(content.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: ID_DOWNLOAD,
+        ..Default::default()
     };
-    if choice == IDYES {
+
+    let mut pressed = 0i32;
+    if unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None) }.is_ok()
+        && pressed == ID_DOWNLOAD
+    {
         open_releases(state);
     }
 }

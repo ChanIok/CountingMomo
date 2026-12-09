@@ -1,4 +1,4 @@
-use crate::core::{Error, arg, error, error_with};
+use crate::core::{Error, error, with_detail};
 use crate::features::scan::layout;
 use crate::features::scan::pages::PageTemplates;
 use crate::features::scan::types::{
@@ -94,12 +94,18 @@ fn load_template(bytes: &[u8], name: &str, search_rect: BoxRect) -> Result<GrayI
     let img = image::load_memory(bytes, name)?;
     let area = layout::rect(&search_rect);
     if img.width() as i32 > area.width || img.height() as i32 > area.height {
-        return Err(error("error.vision.template_too_large"));
+        return Err(with_detail(
+            error("error.app.corrupted"),
+            format!("template_too_large: {name}"),
+        ));
     }
     let gray = img.to_gray();
     let (_, deviation) = gray.mean_std_dev();
     if deviation < CONTENT_MIN_DEVIATION {
-        return Err(error("error.vision.empty_template"));
+        return Err(with_detail(
+            error("error.app.corrupted"),
+            format!("empty_template: {name}"),
+        ));
     }
     Ok(gray)
 }
@@ -169,7 +175,16 @@ pub fn read_page(
     if img.width() as i32 != layout.reference_size[0]
         || img.height() as i32 != layout.reference_size[1]
     {
-        return Err(error("error.vision.capture_size_mismatch"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            format!(
+                "capture_size_mismatch: {}x{} != {}x{}",
+                img.width(),
+                img.height(),
+                layout.reference_size[0],
+                layout.reference_size[1]
+            ),
+        ));
     }
 
     let single_page = first_page && !bottom.at_bottom && !scrollbar_visible(img);
@@ -210,23 +225,26 @@ pub fn read_page(
             let left_edge = shell_edge_present(&gray, x, y, SHELL_LEFT_OUTER, SHELL_LEFT_INNER);
             let top_edge = shell_edge_present(&gray, x, y, SHELL_TOP_OUTER, SHELL_TOP_INNER);
             if left_edge != top_edge {
-                return Err(error_with(
-                    "error.vision.card_not_ready",
-                    vec![arg(y), arg(column)],
+                return Err(with_detail(
+                    error("error.scan.interrupted"),
+                    format!("card_not_ready y={y} col={column}"),
                 ));
             }
             if !left_edge {
                 if !bottom.at_bottom && !single_page {
-                    return Err(error_with(
-                        "error.vision.card_missing",
-                        vec![arg(y), arg(column)],
+                    return Err(with_detail(
+                        error("error.scan.interrupted"),
+                        format!("card_missing y={y} col={column}"),
                     ));
                 }
                 empty_tail = true;
                 continue;
             }
             if empty_tail {
-                return Err(error("error.vision.gap_in_grid"));
+                return Err(with_detail(
+                    error("error.scan.interrupted"),
+                    format!("gap_in_grid y={y} col={column}"),
+                ));
             }
 
             let name = gray.crop(layout::rect(&shifted(layout.name_tracking_rect, x, y)));
@@ -237,9 +255,9 @@ pub fn read_page(
             let (owned, hidden) = if is_owned || is_unowned {
                 let (_, deviation) = name.mean_std_dev();
                 if deviation < CONTENT_MIN_DEVIATION {
-                    return Err(error_with(
-                        "error.vision.content_not_ready",
-                        vec![arg(y), arg(column)],
+                    return Err(with_detail(
+                        error("error.scan.interrupted"),
+                        format!("content_not_ready y={y} col={column}"),
                     ));
                 }
                 (if is_owned { 1 } else { 0 }, false)
@@ -249,9 +267,9 @@ pub fn read_page(
                     match_template_ccoeff_normed_u8(&question, &templates.hidden_question);
                 let score = response.min_max_loc().max_val;
                 if !score.is_finite() || score < HIDDEN_MIN_SCORE {
-                    return Err(error_with(
-                        "error.vision.ownership_not_ready",
-                        vec![arg(y), arg(column), arg(format!("{contrast:.1}"))],
+                    return Err(with_detail(
+                        error("error.scan.interrupted"),
+                        format!("ownership_not_ready y={y} col={column} contrast={contrast:.1}"),
                     ));
                 }
                 (0, true)
@@ -271,7 +289,10 @@ pub fn read_page(
     }
 
     if rows.is_empty() {
-        return Err(error("error.vision.no_readable_rows"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            "no_readable_rows",
+        ));
     }
 
     Ok(Page {
@@ -284,14 +305,20 @@ pub fn read_page(
 
 pub fn make_anchor(page: &Page, layout: &Layout, overlap_rows: usize) -> Result<Anchor, Error> {
     if overlap_rows < 2 || page.rows.len() < overlap_rows {
-        return Err(error("error.vision.not_enough_anchor_rows"));
+        return Err(with_detail(
+            error("error.scan.interrupted"),
+            "not_enough_anchor_rows",
+        ));
     }
     let start = page.rows.len() - overlap_rows;
     let span_rows = MAX_ANCHOR_ROWS.min(overlap_rows);
     let mut templates = Vec::new();
     for (offset, row) in page.rows[start..start + span_rows].iter().enumerate() {
         if row.cards.len() != layout.columns.len() {
-            return Err(error("error.vision.gap_in_anchor_row"));
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                "gap_in_anchor_row",
+            ));
         }
         for card in &row.cards {
             if !card.hidden {
@@ -304,7 +331,7 @@ pub fn make_anchor(page: &Page, layout: &Layout, overlap_rows: usize) -> Result<
         }
     }
     if templates.is_empty() {
-        return Err(error("error.vision.no_anchors"));
+        return Err(with_detail(error("error.scan.interrupted"), "no_anchors"));
     }
     Ok(Anchor {
         y: page.rows[start].y,

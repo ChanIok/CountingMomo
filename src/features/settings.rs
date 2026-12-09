@@ -11,13 +11,15 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 use crate::core::i18n::{self, Language};
-use crate::core::{AppState, Error, arg, error, error_with, with_detail};
+use crate::core::{AppState, Error, error, with_detail};
 use crate::features::scan::{self, ScanMode};
 use crate::ui::main_window;
 use crate::utils::file;
 use crate::utils::string::{path_utf8, to_wide_os};
 
 const REPOSITORY_URL: PCWSTR = w!("https://github.com/ChanIok/CountingMomo");
+const ISSUES_URL: PCWSTR = w!("https://github.com/ChanIok/CountingMomo/issues");
+const WEBSITE_URL: PCWSTR = w!("https://nuan5.pro/data");
 
 fn default_stop_key() -> i32 {
     10
@@ -62,9 +64,12 @@ pub fn initialize(state: &AppState) -> Result<(), Error> {
     let path = root.join("settings.json");
     state.settings.borrow_mut().path = path.clone();
 
-    let exists = path
-        .try_exists()
-        .map_err(|err| with_detail(error("error.settings.check_failed"), err.to_string()))?;
+    let exists = path.try_exists().map_err(|err| {
+        with_detail(
+            error("error.storage.write_failed"),
+            format!("check settings: {err}"),
+        )
+    })?;
 
     if exists {
         let json = file::read(&path)?;
@@ -123,8 +128,8 @@ pub fn save(state: &AppState) {
             main_window::notify(
                 state,
                 with_detail(
-                    error_with("error.settings.save_failed", vec![arg(path_utf8(&path))]),
-                    err.to_string(),
+                    error("error.storage.write_failed"),
+                    format!("serialize settings {}: {err}", path_utf8(&path)),
                 ),
             );
             return;
@@ -132,7 +137,10 @@ pub fn save(state: &AppState) {
     };
 
     if let Err(write_err) = file::write(&temporary, &json) {
-        let mut err = error_with("error.settings.save_failed", vec![arg(path_utf8(&path))]);
+        let mut err = with_detail(
+            error("error.storage.write_failed"),
+            format!("write settings {}", path_utf8(&path)),
+        );
         err.related.push(write_err);
         main_window::notify(state, err);
         return;
@@ -153,25 +161,31 @@ pub fn save(state: &AppState) {
         main_window::notify(
             state,
             with_detail(
-                error_with("error.settings.publish_failed", vec![arg(path_utf8(&path))]),
-                format!("MoveFileExW: {code}"),
+                error("error.storage.write_failed"),
+                format!("MoveFileExW {}: {code}", path_utf8(&path)),
             ),
         );
     }
 }
 
-pub fn cycle_theme(state: &AppState) -> Result<(), Error> {
-    {
-        let mut settings = state.settings.borrow_mut();
-        settings.values.theme = match settings.values.theme.as_str() {
-            "system" => "light",
-            "light" => "dark",
-            _ => "system",
-        }
-        .to_string();
+pub fn set_theme(state: &AppState, theme: &str) -> Result<(), Error> {
+    if !matches!(theme, "system" | "light" | "dark") {
+        return Ok(());
     }
-    save(state);
-    main_window::update_theme(state)
+    let changed = {
+        let mut settings = state.settings.borrow_mut();
+        if settings.values.theme == theme {
+            false
+        } else {
+            settings.values.theme = theme.to_string();
+            true
+        }
+    };
+    if changed {
+        save(state);
+        main_window::update_theme(state)?;
+    }
+    Ok(())
 }
 
 pub fn toggle_language(state: &AppState) {
@@ -221,21 +235,33 @@ pub fn set_mode(state: &AppState, mode: ScanMode) {
     }
 }
 
-pub fn open_repository(state: &AppState) {
+fn open_url(state: &AppState, url: PCWSTR) {
     let hwnd = state.main_window.borrow().hwnd;
     let result = unsafe {
         ShellExecuteW(
             Some(hwnd),
             w!("open"),
-            REPOSITORY_URL,
+            url,
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
     };
     if (result.0 as isize) <= 32 {
-        main_window::notify(state, error("error.app.open_repository"));
+        main_window::notify(state, error("error.open_failed"));
     }
+}
+
+pub fn open_repository(state: &AppState) {
+    open_url(state, REPOSITORY_URL);
+}
+
+pub fn open_issues(state: &AppState) {
+    open_url(state, ISSUES_URL);
+}
+
+pub fn open_website(state: &AppState) {
+    open_url(state, WEBSITE_URL);
 }
 
 #[cfg(test)]

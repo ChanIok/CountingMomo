@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Error as WinError, Interface};
 use windows_numerics::Matrix3x2;
 
-use crate::core::{AppState, Error, arg, error_with};
+use crate::core::{AppState, Error, error, with_detail};
 use crate::ui::button;
 use crate::ui::shared_render_resources;
 
@@ -78,9 +78,9 @@ pub struct Host {
 }
 
 fn comp_err(err: WinError) -> Error {
-    error_with(
-        "error.ui.composition_failed",
-        vec![arg(format!("{:08X}", err.code().0 as u32))],
+    with_detail(
+        error("error.unexpected"),
+        format!("composition: {:08X}", err.code().0 as u32),
     )
 }
 

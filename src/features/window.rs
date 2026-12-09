@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::core::{Error, arg, error, error_with, text_key};
+use crate::core::{Error, error, with_detail};
 use crate::features::scan::{BoxRect, ScanControl, control};
 
 pub const GAME_EXECUTABLE: &str = "X6Game-Win64-Shipping.exe";
@@ -70,9 +70,9 @@ pub struct State {
 
 fn win_op_error(operation: &str) -> Error {
     let code = unsafe { GetLastError().0 };
-    error_with(
-        "error.window.operation_failed",
-        vec![text_key(operation), arg(code)],
+    with_detail(
+        error("error.window.control_failed"),
+        format!("{operation}: Win32={code}"),
     )
 }
 
@@ -132,14 +132,14 @@ pub fn restore(original: &mut Option<SavedWindow>) -> Result<(), Error> {
     if unsafe { SetWindowLongPtrW(saved.hwnd, GWL_STYLE, saved.style) } == 0
         && unsafe { GetLastError().0 } != 0
     {
-        return Err(win_op_error("window.operation.restore_style"));
+        return Err(win_op_error("restore_style"));
     }
 
     unsafe { SetLastError(WIN32_ERROR(0)) };
     if unsafe { SetWindowLongPtrW(saved.hwnd, GWL_EXSTYLE, saved.ex_style) } == 0
         && unsafe { GetLastError().0 } != 0
     {
-        return Err(win_op_error("window.operation.restore_ex_style"));
+        return Err(win_op_error("restore_ex_style"));
     }
 
     let positioned = unsafe {
@@ -156,7 +156,7 @@ pub fn restore(original: &mut Option<SavedWindow>) -> Result<(), Error> {
     .is_ok()
         && unsafe { SetWindowPlacement(saved.hwnd, &saved.placement) }.is_ok();
     if !positioned {
-        return Err(win_op_error("window.operation.restore_position"));
+        return Err(win_op_error("restore_position"));
     }
 
     *original = None;
@@ -207,14 +207,17 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, data: LPARAM) -> BOOL {
 pub fn find(explicit_handle: Option<HWND>, exe: &str) -> Result<HWND, Error> {
     if let Some(hwnd) = explicit_handle {
         if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            return Err(error("error.window.invalid_handle"));
+            return Err(with_detail(
+                error("error.game.not_running"),
+                "invalid_handle",
+            ));
         }
         return Ok(hwnd);
     }
 
     let wanted = exe.to_ascii_lowercase();
     if wanted.is_empty() {
-        return Err(error("error.window.empty_process_name"));
+        return Err(with_detail(error("error.unexpected"), "empty_process_name"));
     }
 
     let pids: Vec<u32> = list_processes()
@@ -223,7 +226,10 @@ pub fn find(explicit_handle: Option<HWND>, exe: &str) -> Result<HWND, Error> {
         .map(|p| p.pid)
         .collect();
     if pids.is_empty() {
-        return Err(error_with("error.window.process_not_found", vec![arg(exe)]));
+        return Err(with_detail(
+            error("error.game.not_running"),
+            format!("process_not_found: {exe}"),
+        ));
     }
 
     let mut lookup = WindowLookup {
@@ -238,21 +244,27 @@ pub fn find(explicit_handle: Option<HWND>, exe: &str) -> Result<HWND, Error> {
         )
     };
 
-    lookup
-        .hwnd
-        .ok_or_else(|| error_with("error.window.no_main_window", vec![arg(exe)]))
+    lookup.hwnd.ok_or_else(|| {
+        with_detail(
+            error("error.game.not_running"),
+            format!("no_main_window: {exe}"),
+        )
+    })
 }
 
 pub fn geometry(hwnd: HWND) -> Result<Geometry, Error> {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
-        return Err(error("error.window.unavailable"));
+        return Err(with_detail(
+            error("error.game.not_running"),
+            "window_unavailable",
+        ));
     }
     let mut client_rect = RECT::default();
     let mut origin = POINT::default();
     if unsafe { GetClientRect(hwnd, &mut client_rect) }.is_err()
         || !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
     {
-        return Err(win_op_error("window.operation.read_client"));
+        return Err(win_op_error("read_client"));
     }
     Ok(Geometry {
         width: client_rect.right,
@@ -270,7 +282,7 @@ pub fn prepare(
     timeout: f64,
 ) -> Result<Target, Error> {
     if control::stop_requested(ctrl) {
-        return Err(error("error.scan.stopped"));
+        return Err(error("scan.stopped"));
     }
 
     if original.is_none() {
@@ -280,13 +292,13 @@ pub fn prepare(
         unsafe { SetLastError(WIN32_ERROR(0)) };
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
         if style == 0 && unsafe { GetLastError().0 } != 0 {
-            return Err(win_op_error("window.operation.save_style"));
+            return Err(win_op_error("save_style"));
         }
 
         unsafe { SetLastError(WIN32_ERROR(0)) };
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         if ex_style == 0 && unsafe { GetLastError().0 } != 0 {
-            return Err(win_op_error("window.operation.save_ex_style"));
+            return Err(win_op_error("save_ex_style"));
         }
 
         let mut placement = WINDOWPLACEMENT {
@@ -294,7 +306,7 @@ pub fn prepare(
             ..Default::default()
         };
         if pid == 0 || unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_err() {
-            return Err(win_op_error("window.operation.save_position"));
+            return Err(win_op_error("save_position"));
         }
 
         *original = Some(SavedWindow {
@@ -312,10 +324,13 @@ pub fn prepare(
     }
     while unsafe { IsIconic(hwnd) }.as_bool() || unsafe { IsZoomed(hwnd) }.as_bool() {
         if control::stop_requested(ctrl) {
-            return Err(error("error.scan.stopped"));
+            return Err(error("scan.stopped"));
         }
         if Instant::now() >= deadline {
-            return Err(error("error.window.restore_timeout"));
+            return Err(with_detail(
+                error("error.window.control_failed"),
+                "restore_timeout",
+            ));
         }
         thread::sleep(Duration::from_millis(30));
     }
@@ -326,7 +341,7 @@ pub fn prepare(
     };
     let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     if !unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
-        return Err(win_op_error("window.operation.read_monitor"));
+        return Err(win_op_error("read_monitor"));
     }
     let x = monitor.rcMonitor.left + (monitor.rcMonitor.right - monitor.rcMonitor.left - width) / 2;
     let y = monitor.rcMonitor.top;
@@ -334,7 +349,7 @@ pub fn prepare(
     unsafe { SetLastError(WIN32_ERROR(0)) };
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
     if style == 0 && unsafe { GetLastError().0 } != 0 {
-        return Err(win_op_error("window.operation.read_style"));
+        return Err(win_op_error("read_style"));
     }
 
     let borderless = (style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | (WS_POPUP.0 as isize);
@@ -342,7 +357,7 @@ pub fn prepare(
     if unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, borderless) } == 0
         && unsafe { GetLastError().0 } != 0
     {
-        return Err(win_op_error("window.operation.set_borderless"));
+        return Err(win_op_error("set_borderless"));
     }
 
     if unsafe {
@@ -358,13 +373,13 @@ pub fn prepare(
     }
     .is_err()
     {
-        return Err(win_op_error("window.operation.resize"));
+        return Err(win_op_error("resize"));
     }
 
     let mut since: Option<Instant> = None;
     while Instant::now() < deadline {
         if control::stop_requested(ctrl) {
-            return Err(error("error.scan.stopped"));
+            return Err(error("scan.stopped"));
         }
         let actual = geometry(hwnd)?;
         let now = Instant::now();
@@ -378,7 +393,10 @@ pub fn prepare(
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
                 if pid == 0 {
-                    return Err(error("error.window.process_exited"));
+                    return Err(with_detail(
+                        error("error.game.not_running"),
+                        "process_exited",
+                    ));
                 }
                 return Ok(Target {
                     hwnd,
@@ -393,25 +411,34 @@ pub fn prepare(
         thread::sleep(Duration::from_millis(30));
     }
 
-    Err(error("error.window.resize_timeout"))
+    Err(with_detail(
+        error("error.window.control_failed"),
+        "resize_timeout",
+    ))
 }
 
 pub fn check(ctrl: &ScanControl, target: &Target, foreground: bool) -> Result<(), Error> {
     if control::stop_requested(ctrl) {
-        return Err(error("error.scan.cancelled"));
+        return Err(error("scan.stopped"));
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(target.hwnd, Some(&mut pid)) };
     if pid != target.pid {
-        return Err(error("error.window.process_changed"));
+        return Err(with_detail(
+            error("error.game.not_running"),
+            "process_changed",
+        ));
     }
     let size = geometry(target.hwnd)?;
     if size.width != target.width || size.height != target.height {
-        return Err(error("error.window.size_changed"));
+        return Err(with_detail(
+            error("error.window.control_failed"),
+            "size_changed",
+        ));
     }
     if foreground && unsafe { GetForegroundWindow() } != target.hwnd {
         control::request_stop(ctrl);
-        return Err(error("error.scan.cancelled"));
+        return Err(error("scan.stopped"));
     }
     Ok(())
 }
@@ -434,7 +461,10 @@ pub fn activate(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
         }
         thread::sleep(Duration::from_millis(30));
     }
-    Err(error("error.window.focus_timeout"))
+    Err(with_detail(
+        error("error.window.control_failed"),
+        "focus_timeout",
+    ))
 }
 
 struct VisibleIntersections {
@@ -465,7 +495,10 @@ pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
         || bounds[0] >= bounds[2]
         || bounds[1] >= bounds[3]
     {
-        return Err(error("error.window.invalid_scroll_region"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "invalid_scroll_region",
+        ));
     }
 
     let mut visible = VisibleIntersections {
@@ -508,7 +541,10 @@ pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
         }
     }
 
-    Err(error("error.window.scroll_region_obscured"))
+    Err(with_detail(
+        error("error.window.obscured"),
+        "scroll_region_obscured",
+    ))
 }
 
 pub fn primary_monitor_height() -> i32 {
@@ -548,7 +584,10 @@ pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Re
     check(ctrl, target, true)?;
     let size = geometry(target.hwnd)?;
     if point.x < 0 || point.y < 0 || point.x >= target.width || point.y >= target.height {
-        return Err(error("error.window.point_outside_client"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "point_outside_client",
+        ));
     }
     let screen = POINT {
         x: size.origin.x + point.x,
@@ -557,10 +596,13 @@ pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Re
     let on_monitor = !unsafe { MonitorFromPoint(screen, MONITOR_DEFAULTTONULL) }.is_invalid();
     let hit = unsafe { WindowFromPoint(screen) };
     if !on_monitor || unsafe { GetAncestor(hit, GA_ROOT) } != target.hwnd {
-        return Err(error("error.window.point_obscured"));
+        return Err(with_detail(
+            error("error.window.obscured"),
+            "point_obscured",
+        ));
     }
     if unsafe { SetCursorPos(screen.x, screen.y) }.is_err() {
-        return Err(win_op_error("window.operation.move_pointer"));
+        return Err(win_op_error("move_pointer"));
     }
     Ok(())
 }
@@ -572,7 +614,10 @@ pub fn scroll(
     notches: i32,
 ) -> Result<(), Error> {
     if !(1..=MAX_WHEEL_NOTCHES).contains(&notches) {
-        return Err(error("error.window.invalid_scroll_amount"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "invalid_scroll_amount",
+        ));
     }
     position_pointer(ctrl, target, point)?;
     wheel(ctrl, target, notches)
@@ -580,7 +625,10 @@ pub fn scroll(
 
 pub fn wheel(ctrl: &ScanControl, target: &Target, notches: i32) -> Result<(), Error> {
     if notches == 0 || !(-MAX_WHEEL_NOTCHES..=MAX_WHEEL_NOTCHES).contains(&notches) {
-        return Err(error("error.window.invalid_wheel_amount"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "invalid_wheel_amount",
+        ));
     }
     check(ctrl, target, true)?;
     let input = INPUT {
@@ -595,7 +643,7 @@ pub fn wheel(ctrl: &ScanControl, target: &Target, notches: i32) -> Result<(), Er
     };
     let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
     if sent != 1 {
-        return Err(win_op_error("window.operation.send_input"));
+        return Err(win_op_error("send_input"));
     }
     Ok(())
 }
@@ -608,7 +656,10 @@ pub fn scroll_with_hover(
     park: Option<POINT>,
 ) -> Result<(), Error> {
     if !(1..=MAX_WHEEL_NOTCHES).contains(&notches) {
-        return Err(error("error.window.invalid_scroll_amount"));
+        return Err(with_detail(
+            error("error.unexpected"),
+            "invalid_scroll_amount",
+        ));
     }
     position_pointer(ctrl, target, point)?;
     thread::sleep(Duration::from_millis(60));
@@ -641,12 +692,12 @@ pub fn click(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
         },
     };
     if unsafe { SendInput(&[down], size_of::<INPUT>() as i32) } != 1 {
-        return Err(win_op_error("window.operation.click"));
+        return Err(win_op_error("click_down"));
     }
     // Hold across multiple frames so the game registers press before release even at 30-60 FPS.
     thread::sleep(Duration::from_millis(55));
     if unsafe { SendInput(&[up], size_of::<INPUT>() as i32) } != 1 {
-        return Err(win_op_error("window.operation.click"));
+        return Err(win_op_error("click_up"));
     }
     Ok(())
 }
@@ -700,12 +751,12 @@ pub fn press_key(ctrl: &ScanControl, target: &Target, vk: u16) -> Result<(), Err
         },
     };
     if unsafe { SendInput(&[down], size_of::<INPUT>() as i32) } != 1 {
-        return Err(win_op_error("window.operation.send_input"));
+        return Err(win_op_error("key_down"));
     }
     // Hold across a few frames so the game's input loop reliably registers the key press.
     thread::sleep(Duration::from_millis(50));
     if unsafe { SendInput(&[up], size_of::<INPUT>() as i32) } != 1 {
-        return Err(win_op_error("window.operation.send_input"));
+        return Err(win_op_error("key_up"));
     }
     Ok(())
 }
