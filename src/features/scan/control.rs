@@ -1,6 +1,5 @@
 use std::sync::atomic::Ordering;
 
-use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_F1, VK_LWIN,
     VK_MENU, VK_RWIN, VK_SHIFT,
@@ -43,9 +42,9 @@ pub fn check_hotkey(state: &AppState) {
 }
 
 pub fn wake_capture(ctrl: &ScanControl) {
-    let guard = ctrl.frame_ready.lock().unwrap();
-    if let Some(handle) = *guard {
-        let _ = unsafe { SetEvent(handle.0) };
+    let event = ctrl.frame_ready.lock().unwrap().clone();
+    if let Some(event) = event {
+        event.signal();
     }
 }
 

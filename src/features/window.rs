@@ -170,7 +170,9 @@ struct WindowLookup<'a> {
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, data: LPARAM) -> BOOL {
-    let lookup = unsafe { &mut *(data.0 as *mut WindowLookup<'_>) };
+    let Some(lookup) = (unsafe { (data.0 as *mut WindowLookup<'_>).as_mut() }) else {
+        return BOOL(0);
+    };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if !lookup.pids.contains(&pid) {
@@ -196,7 +198,8 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, data: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let area = (rect.right - rect.left) as i64 * (rect.bottom - rect.top) as i64;
+    let area = (i64::from(rect.right) - i64::from(rect.left))
+        * (i64::from(rect.bottom) - i64::from(rect.top));
     if area > lookup.area {
         lookup.area = area;
         lookup.hwnd = Some(hwnd);
@@ -478,9 +481,13 @@ unsafe extern "system" fn enum_monitors_proc(
     screen: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
-    let visible = unsafe { &mut *(data.0 as *mut VisibleIntersections) };
+    let Some(visible) = (unsafe { (data.0 as *mut VisibleIntersections).as_mut() }) else {
+        return BOOL(0);
+    };
     let mut overlap = RECT::default();
-    if unsafe { IntersectRect(&mut overlap, &visible.region, screen) }.as_bool() {
+    if !screen.is_null()
+        && unsafe { IntersectRect(&mut overlap, &visible.region, screen) }.as_bool()
+    {
         visible.intersections.push(overlap);
     }
     BOOL(1)
@@ -521,8 +528,10 @@ pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
     };
 
     visible.intersections.sort_by(|a, b| {
-        let area_a = (a.right - a.left) as i64 * (a.bottom - a.top) as i64;
-        let area_b = (b.right - b.left) as i64 * (b.bottom - b.top) as i64;
+        let area_a =
+            (i64::from(a.right) - i64::from(a.left)) * (i64::from(a.bottom) - i64::from(a.top));
+        let area_b =
+            (i64::from(b.right) - i64::from(b.left)) * (i64::from(b.bottom) - i64::from(b.top));
         area_b.cmp(&area_a)
     });
 

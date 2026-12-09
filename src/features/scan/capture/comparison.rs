@@ -9,18 +9,17 @@ use windows::Win32::Graphics::Direct3D::{D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
-    D3D11_FORMAT_SUPPORT_SHADER_LOAD, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER,
-    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Buffer,
-    ID3D11ComputeShader, ID3D11Query, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11UnorderedAccessView,
+    D3D11_FORMAT_SUPPORT_SHADER_LOAD, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Query,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::{BOOL, Error as WinError, s};
 
 use crate::core::{Error, error, with_detail};
-use crate::features::scan::capture::CaptureState;
+use crate::features::scan::capture::{CaptureState, MappedRead};
 
 const SHADER_SOURCE: &str = r#"
 Texture2D<float4> current : register(t0);
@@ -78,12 +77,13 @@ const _: () = assert!(size_of::<Constants>() == 32);
 
 #[derive(Default)]
 pub struct ComparisonState {
-    pub reference: Option<ID3D11Texture2D>,
+    // Drop views before their backing texture/buffer resources.
     pub reference_view: Option<ID3D11ShaderResourceView>,
+    pub reference: Option<ID3D11Texture2D>,
     pub shader: Option<ID3D11ComputeShader>,
     pub constants: Option<ID3D11Buffer>,
-    pub changed: Option<ID3D11Buffer>,
     pub changed_view: Option<ID3D11UnorderedAccessView>,
+    pub changed: Option<ID3D11Buffer>,
     pub changed_readback: Option<ID3D11Buffer>,
     pub completed: Option<ID3D11Query>,
     pub reference_valid: bool,
@@ -95,6 +95,15 @@ pub struct ComparisonState {
 
 fn gpu_error(err: WinError) -> Error {
     with_detail(error("error.unexpected"), format!("gpu: {}", err.message()))
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> Option<&[u8]> {
+    let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
+    let len = unsafe { blob.GetBufferSize() };
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 pub fn initialize(capture: &mut CaptureState) -> Result<(), Error> {
@@ -131,25 +140,18 @@ pub fn initialize(capture: &mut CaptureState) -> Result<(), Error> {
     };
     if compiled.is_err() {
         let mut failure = with_detail(error("error.unexpected"), "shader_compile_failed");
-        if let Some(blob) = errors {
-            let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
-            let len = unsafe { blob.GetBufferSize() };
-            if !ptr.is_null() && len > 0 {
-                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-                failure.detail = String::from_utf8_lossy(slice).into_owned();
-            }
+        if let Some(blob) = errors
+            && let Some(slice) = blob_bytes(&blob)
+        {
+            failure.detail = String::from_utf8_lossy(slice).into_owned();
         }
         return Err(failure);
     }
     let bytecode =
         bytecode.ok_or_else(|| with_detail(error("error.unexpected"), "shader_compile_failed"))?;
 
-    let shader_slice = unsafe {
-        std::slice::from_raw_parts(
-            bytecode.GetBufferPointer() as *const u8,
-            bytecode.GetBufferSize(),
-        )
-    };
+    let shader_slice = blob_bytes(&bytecode)
+        .ok_or_else(|| with_detail(error("error.unexpected"), "shader_compile_failed"))?;
     let mut shader = None;
     unsafe { device.CreateComputeShader(shader_slice, None, Some(&mut shader)) }
         .map_err(gpu_error)?;
@@ -405,11 +407,11 @@ where
 
         let context = capture.context.as_ref().unwrap();
         let readback = capture.comparison.changed_readback.as_ref().unwrap();
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { context.Map(readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-            .map_err(gpu_error)?;
-        let value = unsafe { *(mapped.pData as *const u32) };
-        unsafe { context.Unmap(readback, 0) };
+        let mapped = MappedRead::map(context, readback).map_err(gpu_error)?;
+        let value = mapped
+            .read_u32()
+            .ok_or_else(|| with_detail(error("error.unexpected"), "gpu_null_map"))?;
+        drop(mapped);
         if capture.settings.channel_tolerance == 0 {
             different = value != 0;
         } else {

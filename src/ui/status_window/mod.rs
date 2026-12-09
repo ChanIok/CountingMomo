@@ -116,6 +116,25 @@ impl Default for State {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // Detach GWLP_USERDATA before DestroyWindow so synchronous WM_DESTROY / WM_NCDESTROY
+            // cannot re-enter &AppState while AppState is being dropped.
+            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
+            self.visible = false;
+            self.buttons = button::State::default();
+            if unsafe { GetCapture() } == self.hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            self.indicator = composition::Layer::default();
+            self.composition = composition::Host::default();
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
 fn position(anchor: HWND, dpi: u32, height: i32) -> Option<RECT> {
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -164,8 +183,9 @@ fn paint_with_recovery(state: &AppState) -> Result<(), Error> {
 
 fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let mut state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AppState;
-    if message == WM_NCCREATE {
-        let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+    if message == WM_NCCREATE
+        && let Some(create) = unsafe { (lparam.0 as *const CREATESTRUCTW).as_ref() }
+    {
         state_ptr = create.lpCreateParams as *const AppState;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
         if !state_ptr.is_null() {
@@ -767,5 +787,22 @@ mod tests {
             i18n::tr_user_error(&state, &err),
             "未识别到「设计图」页面，请在游戏中打开该页面后重试。"
         );
+    }
+
+    #[test]
+    fn dropping_state_detaches_and_destroys_live_window() {
+        use crate::utils::apartment::Apartment;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let _apartment = Apartment::init_sta().expect("WinRT STA init");
+        let state = Box::new(AppState::default());
+        create(&state).expect("status window create");
+        let hwnd = state.status_window.borrow().hwnd;
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+
+        // Drop AppState directly without calling destroy(&state); State::drop must detach
+        // GWLP_USERDATA before DestroyWindow so no UAF or RefCell reentrancy occurs.
+        drop(state);
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
     }
 }
