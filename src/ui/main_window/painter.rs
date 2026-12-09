@@ -552,7 +552,6 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
     let capture_op = {
         let mut window = state.main_window.borrow_mut();
         composition::create(state, &mut window.composition, hwnd)?;
-
         if window.redraw {
             let scroll_y = window.scroll_y;
             let view = window.view.clone();
@@ -560,6 +559,11 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
             let pixel_w = window.width;
             let pixel_h = window.height;
             let dpi = window.dpi;
+            let mut canvas = colors.canvas;
+            // Keep the backdrop attached so activation doesn't switch both composition targets.
+            if window.active && window.acrylic.visible {
+                canvas.a = if colors.dark { 0.88 } else { 0.90 };
+            }
 
             composition::draw(
                 state,
@@ -568,7 +572,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                 pixel_h,
                 dpi,
                 |target, origin| {
-                    unsafe { target.Clear(Some(&colors.canvas)) };
+                    unsafe { target.Clear(Some(&canvas)) };
 
                     let px = 96.0 / dpi as f32;
 

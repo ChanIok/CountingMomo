@@ -28,8 +28,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, IsIconic, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, IsIconic, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WS_EX_NOREDIRECTIONBITMAP,
 };
 use windows::core::{BOOL, Error as WinError, Interface};
 use windows_numerics::Matrix3x2;
@@ -487,14 +487,16 @@ impl Drop for PaintGuard {
     }
 }
 
-/// Calls `BeginPaint` and clears the GDI backing surface, guaranteeing `EndPaint` on drop
-/// even if DirectComposition painting unwinds.
+/// Guarantees `EndPaint` on drop, clearing the backing surface only for GDI-redirected windows.
 pub fn begin_paint(hwnd: HWND) -> PaintGuard {
     let mut ps = PAINTSTRUCT::default();
     let dc = unsafe { BeginPaint(hwnd, &mut ps) };
-    let mut client = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut client) };
-    let brush = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
-    let _ = unsafe { FillRect(dc, &client, brush) };
-    PaintGuard { hwnd, ps }
+    let guard = PaintGuard { hwnd, ps };
+    if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOREDIRECTIONBITMAP.0 == 0 {
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        let brush = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
+        let _ = unsafe { FillRect(dc, &client, brush) };
+    }
+    guard
 }

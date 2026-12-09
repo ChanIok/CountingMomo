@@ -338,6 +338,10 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
             }
         }
         Style::NavItem => {
+            let mut pressed = colors.pressed;
+            if !colors.high_contrast {
+                pressed.a = if colors.dark { 0.04 } else { 0.03 };
+            }
             let fg = if spec.selected {
                 if colors.high_contrast {
                     colors.accent_text
@@ -348,9 +352,9 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                 colors.muted
             };
             if spec.selected {
-                (colors.tab_active, transparent, colors.pressed, fg)
+                (colors.tab_active, transparent, pressed, fg)
             } else {
-                (transparent, colors.hover_island, colors.pressed, fg)
+                (transparent, colors.hover_island, pressed, fg)
             }
         }
         Style::SegmentItem => {
