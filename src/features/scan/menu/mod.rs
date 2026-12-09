@@ -278,11 +278,8 @@ fn send_scroll(ctx: &WorkerContext, point: Point, notches: i32) -> Result<i64, E
     }
 }
 
-fn menu_not_found(reason: &str) -> Error {
-    with_detail(
-        error_with("error.page.not_found", vec![text_key("mode.compendium")]),
-        reason,
-    )
+fn navigation_error(reason: &str) -> Error {
+    with_detail(error("error.scan.interrupted"), reason)
 }
 
 fn wait_navigation<P>(
@@ -515,7 +512,7 @@ fn rewind_outer(ctx: &mut WorkerContext) -> Result<(), Error> {
             let img = &ctx.session.menu.last_frame.as_ref().unwrap().bgr;
             infer_root_layout(&ctx.session.menu.catalog, img, &gray_float(img))
         }
-        .ok_or_else(|| menu_not_found("rewind_outer: layout missing"))?;
+        .ok_or_else(|| navigation_error("rewind_outer: layout missing"))?;
 
         if (after.origin - OUTER_TOP_ORIGIN).abs() <= OUTER_TOP_TOLERANCE {
             return Ok(());
@@ -526,7 +523,7 @@ fn rewind_outer(ctx: &mut WorkerContext) -> Result<(), Error> {
             return Ok(());
         }
     }
-    Err(menu_not_found("rewind_outer: max attempts"))
+    Err(navigation_error("rewind_outer: max attempts"))
 }
 
 fn click_root_row(ctx: &mut WorkerContext, row: usize) -> Result<(), Error> {
@@ -535,14 +532,14 @@ fn click_root_row(ctx: &mut WorkerContext, row: usize) -> Result<(), Error> {
         infer_root_layout(&ctx.session.menu.catalog, img, &gray_float(img))
     };
     let Some(layout) = layout else {
-        return Err(menu_not_found("click_root_row: layout missing"));
+        return Err(navigation_error("click_root_row: layout missing"));
     };
     if row >= layout.points.len() {
-        return Err(menu_not_found("click_root_row: row out of range"));
+        return Err(navigation_error("click_root_row: row out of range"));
     }
     let point = layout.points[row];
     if point.y - ROOT_HALF_SIZE < MENU_RECT[1] || point.y + ROOT_HALF_SIZE >= MENU_RECT[3] {
-        return Err(menu_not_found("click_root_row: point outside menu"));
+        return Err(navigation_error("click_root_row: point outside menu"));
     }
     let sent = send_input(ctx, point, 0)?;
     wait_navigation_any(ctx, sent)?;
@@ -708,10 +705,9 @@ pub fn prepare(ctx: &mut WorkerContext, frame_timeout: f64) -> Result<(), ScanIn
 }
 
 pub fn begin(ctx: &mut WorkerContext) -> Result<(), Error> {
+    wait_for_search(ctx)?;
     ctx.session.menu.stage = "initializing".to_string();
     park(ctx)?;
-    ctx.session.menu.stage = "waiting_initial".to_string();
-    wait_navigation_any(ctx, capture::source_time())?;
 
     let hair_row = root_row_of("hair");
     let inspect = |ctx: &WorkerContext| -> Option<RootLayout> {
@@ -731,7 +727,7 @@ pub fn begin(ctx: &mut WorkerContext) -> Result<(), Error> {
         rewind_outer(ctx)?;
         layout = inspect(ctx);
         if !usable(layout) {
-            return Err(menu_not_found("begin: menu unusable after reset"));
+            return Err(navigation_error("begin: menu unusable after reset"));
         }
     }
 
@@ -740,16 +736,69 @@ pub fn begin(ctx: &mut WorkerContext) -> Result<(), Error> {
     if layout.highlighted == hair_row as i32 {
         ctx.session.menu.stage = "resetting".to_string();
         let dresses_row =
-            root_row_of("dresses").ok_or_else(|| menu_not_found("begin: dresses row missing"))?;
+            root_row_of("dresses").ok_or_else(|| navigation_error("begin: dresses row missing"))?;
         click_root_row(ctx, dresses_row)?;
         let after = inspect(ctx);
         if after.is_none_or(|a| a.highlighted == hair_row as i32) {
-            return Err(menu_not_found(
+            return Err(navigation_error(
                 "begin: dresses click did not move selection",
             ));
         }
     }
     Ok(())
+}
+
+fn wait_for_search(ctx: &mut WorkerContext) -> Result<(), Error> {
+    let pixels = image::load_memory(
+        include_bytes!("../../../../resources/scan/compendium_search.png"),
+        "compendium_search.png",
+    )?;
+    let search = icon_signal(&pixels);
+    let deadline = Instant::now() + Duration::from_secs_f64(ctx.session.menu.frame_timeout);
+    let target = ctx.session.resources.target;
+    let ctrl = &ctx.control;
+    let mut after = 0;
+    let mut rejection = error("error.page.frame_timeout");
+
+    while let Some(frame) = capture::wait_stable_frame(
+        &mut ctx.capture,
+        after,
+        deadline,
+        || window::check(ctrl, &target, true),
+        false,
+    )? {
+        let result = verify_search(&frame.bgr, &search);
+        after = frame.source_time;
+        ctx.session.menu.last_frame = Some(frame);
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => rejection = err,
+        }
+    }
+    Err(rejection)
+}
+
+fn verify_search(frame: &BgrImage, search: &FloatImage) -> Result<(), Error> {
+    let score = vision::search_header_score(frame, search);
+    if score < 0.70 {
+        return Err(with_detail(
+            error_with(
+                "error.page.not_found",
+                vec![text_key("scan.page.compendium_search")],
+            ),
+            format!("search header score={score:.3}"),
+        ));
+    }
+
+    let selection_border = vision::clothing_selection_border(frame);
+    if selection_border >= 9.0 {
+        Ok(())
+    } else {
+        Err(with_detail(
+            error("error.page.compendium_clothing_tab"),
+            format!("clothing selection border={selection_border:.1}"),
+        ))
+    }
 }
 
 pub fn open_group(ctx: &mut WorkerContext, group: &Group) -> Result<(), Error> {
@@ -883,6 +932,19 @@ mod tests {
     use super::*;
     use crate::core::i18n;
     use crate::utils::apartment::Apartment;
+
+    #[test]
+    fn clothing_highlight_uses_frame_edges_not_icon_brightness() {
+        let mut frame = BgrImage::from_raw(960, 160, vec![55; 960 * 160 * 3]);
+        frame.fill_rect(crate::vision::Rect::new(43, 66, 36, 32), [255; 3]);
+        assert_eq!(vision::clothing_selection_border(&frame), 0.0);
+
+        frame.fill_rect(crate::vision::Rect::new(25, 61, 66, 1), [135; 3]);
+        assert_eq!(vision::clothing_selection_border(&frame), 0.0);
+
+        frame.fill_rect(crate::vision::Rect::new(25, 126, 66, 1), [135; 3]);
+        assert_eq!(vision::clothing_selection_border(&frame), 80.0);
+    }
 
     #[test]
     fn all_menu_catalog_keys_exist_in_locales() {

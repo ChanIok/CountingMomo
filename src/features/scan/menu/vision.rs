@@ -32,6 +32,37 @@ pub fn icon_signal(image: &BgrImage) -> FloatImage {
     subtract_clamp_zero(&smoothed, &blurred)
 }
 
+pub(super) fn search_header_score(image: &BgrImage, template: &FloatImage) -> f64 {
+    const TOLERANCE: i32 = 4;
+    let area = Rect::new(
+        905 - TOLERANCE,
+        18 - TOLERANCE,
+        template.width() as i32 + 2 * TOLERANCE,
+        template.height() as i32 + 2 * TOLERANCE,
+    );
+    let query = icon_signal(&image.crop(area));
+    match_template_ccoeff_normed_f32(&query, template)
+        .min_max_loc()
+        .max_val
+}
+
+pub(super) fn clothing_selection_border(image: &BgrImage) -> f32 {
+    const STRIP_TOP: i32 = 54;
+    const TOP_EDGE: i32 = 60;
+    const BOTTOM_EDGE: i32 = 127;
+    // Average over the middle of each frame edge, away from the glyph and the corner glow.
+    let strip = Rect::new(26, STRIP_TOP, 64, 80);
+    let value = gray_float(&image.crop(strip));
+    let rows = value.reduce_avg_rows(Rect::new(0, 0, strip.width, strip.height));
+    let edge = |y: i32| {
+        let center = (y - STRIP_TOP) as usize;
+        (center - 2..=center + 2)
+            .map(|i| rows[i] - rows[i - 2].max(rows[i + 2]))
+            .fold(0.0f32, f32::max)
+    };
+    edge(TOP_EDGE).min(edge(BOTTOM_EDGE))
+}
+
 pub fn locate(image: &BgrImage, icon: &Icon, bounds: &BoxRect, child: bool) -> Option<Match> {
     let query = icon_signal(&image.crop(layout::rect(bounds)));
     let width = icon.signal.width();
