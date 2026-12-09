@@ -3,8 +3,6 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-
 use crate::core::{AppState, Error, arg, error, error_with, i18n, text_key, with_detail};
 use crate::features::result::ExportData;
 use crate::features::scan::capture::{self, CaptureState};
@@ -18,6 +16,7 @@ use crate::features::scan::sketches;
 use crate::features::scan::state::{Request, Session, WorkerContext};
 use crate::features::scan::types::{Outcome, Phase, Progress, ScanMode};
 use crate::features::window;
+use crate::utils::apartment::Apartment;
 
 pub fn execute(ctx: &mut WorkerContext) -> Outcome {
     let mode = ctx.request.mode;
@@ -199,68 +198,69 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
         .name("scan-worker".to_string())
         .spawn(move || {
             let started = Instant::now();
-            let mut ctx = WorkerContext {
-                control: ctrl.clone(),
-                request,
-                original_window,
-                capture: CaptureState::default(),
-                session: Session::default(),
-            };
+            let (outcome, original_window) = {
+                // Keep `_apartment` alive until `ctx` (holding WGC/COM objects) has dropped.
+                let apartment = Apartment::init_mta();
+                let mut ctx = WorkerContext {
+                    control: ctrl.clone(),
+                    request,
+                    original_window,
+                    capture: CaptureState::default(),
+                    session: Session::default(),
+                };
 
-            let apartment = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-            let mut outcome = if let Err(ref err) = apartment {
-                Outcome {
-                    status: Phase::Failed,
-                    message: with_detail(
-                        error("error.unexpected"),
-                        format!("RoInitialize(MTA): {:08X}", err.code().0 as u32),
-                    ),
-                    ..Default::default()
-                }
-            } else {
-                match catch_unwind(AssertUnwindSafe(|| execute(&mut ctx))) {
-                    Ok(out) => out,
-                    Err(payload) => {
-                        let detail = panic_message(payload);
-                        let msg = if detail.is_empty() {
-                            error("error.unexpected")
-                        } else {
-                            with_detail(error("error.unexpected"), detail)
-                        };
-                        let _ = capture::stop(&mut ctx.capture, &ctx.control);
-                        let _ = window::restore(&mut ctx.original_window);
-                        Outcome {
-                            status: Phase::Failed,
-                            message: msg,
-                            ..Default::default()
+                let mut outcome = if let Err(ref err) = apartment {
+                    Outcome {
+                        status: Phase::Failed,
+                        message: with_detail(
+                            error("error.unexpected"),
+                            format!("RoInitialize(MTA): {:08X}", err.code().0 as u32),
+                        ),
+                        ..Default::default()
+                    }
+                } else {
+                    match catch_unwind(AssertUnwindSafe(|| execute(&mut ctx))) {
+                        Ok(out) => out,
+                        Err(payload) => {
+                            let detail = panic_message(payload);
+                            let msg = if detail.is_empty() {
+                                error("error.unexpected")
+                            } else {
+                                with_detail(error("error.unexpected"), detail)
+                            };
+                            let _ = capture::stop(&mut ctx.capture, &ctx.control);
+                            let _ = window::restore(&mut ctx.original_window);
+                            Outcome {
+                                status: Phase::Failed,
+                                message: msg,
+                                ..Default::default()
+                            }
                         }
                     }
+                };
+
+                outcome.elapsed_seconds = started.elapsed().as_secs_f64();
+
+                if let Err(diag_err) = diagnostics::save(&ctx, &mut outcome) {
+                    let mut warning = with_detail(
+                        error("error.storage.write_failed"),
+                        "diagnostics_save_failed",
+                    );
+                    warning.related.push(diag_err);
+                    if outcome.warning.is_empty() {
+                        outcome.warning = warning;
+                    } else {
+                        outcome.warning.related.push(warning);
+                    }
                 }
+
+                runtime::release_run(&mut ctx);
+                (outcome, ctx.original_window)
             };
-
-            outcome.elapsed_seconds = started.elapsed().as_secs_f64();
-
-            if let Err(diag_err) = diagnostics::save(&ctx, &mut outcome) {
-                let mut warning = with_detail(
-                    error("error.storage.write_failed"),
-                    "diagnostics_save_failed",
-                );
-                warning.related.push(diag_err);
-                if outcome.warning.is_empty() {
-                    outcome.warning = warning;
-                } else {
-                    outcome.warning.related.push(warning);
-                }
-            }
-
-            runtime::release_run(&mut ctx);
-            if apartment.is_ok() {
-                unsafe { RoUninitialize() };
-            }
 
             let notify = {
                 let mut channel = ctrl.channel.lock().unwrap();
-                channel.pending = Some((outcome, ctx.original_window));
+                channel.pending = Some((outcome, original_window));
                 if !channel.notification_pending {
                     channel.notification_pending = true;
                     true

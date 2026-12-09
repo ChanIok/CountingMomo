@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR,
+    GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, IntersectRect,
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindowAsync, WHEEL_DELTA, WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, Owned};
 
 use crate::core::{Error, error, with_detail};
 use crate::features::scan::{BoxRect, ScanControl, control};
@@ -86,13 +86,14 @@ fn list_processes() -> Vec<ProcessEntry> {
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return result;
     };
+    let snapshot = unsafe { Owned::new(snapshot) };
 
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
 
-    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+    if unsafe { Process32FirstW(*snapshot, &mut entry) }.is_ok() {
         loop {
             let end = entry
                 .szExeFile
@@ -106,13 +107,12 @@ fn list_processes() -> Vec<ProcessEntry> {
                 pid: entry.th32ProcessID,
                 exe,
             });
-            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+            if unsafe { Process32NextW(*snapshot, &mut entry) }.is_err() {
                 break;
             }
         }
     }
 
-    let _ = unsafe { CloseHandle(snapshot) };
     result
 }
 

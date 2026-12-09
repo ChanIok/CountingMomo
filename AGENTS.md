@@ -92,7 +92,7 @@ The application runs as a single native Win32 process with clear thread responsi
   - `main_window`: layout, Direct2D painter, Win32 window procedure, keyboard navigation, stop-key recording
   - `status_window`: non-activating bottom-right overlay on the game monitor with pulsing status indicator
   - `theme`, `composition`, `backdrop`, `button`, `drawing`, `shared_render_resources`: custom D2D/DComp controls, light/dark/high-contrast themes, Mica/Acrylic backdrop effects
-- `utils::*` — shared utilities: `file`, `image` (WIC PNG), `string` (UTF-16 helpers), `clipboard`, `timer` (high-resolution waitable timer)
+- `utils::*` — shared utilities: `apartment` (WinRT/COM RAII apartment guard), `file`, `image` (WIC PNG), `string` (UTF-16 helpers), `clipboard`, `timer` (high-resolution waitable timer)
 
 ### Key Patterns & Invariants
 - **GPU Stability Verification**: After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over the configured comparison rectangle (with optional channel-tolerance thresholds for dynamic backgrounds). A frame is declared stable after remaining unchanged for `0.25s`, and only the stable frame is staged and read back to CPU. Compendium and Glow Up run at 960x3840 (1:4) borderless vertical; Sketches uses 960px width with height up to 3840px capped so the vertically centered detail-panel arrow stays inside the primary monitor.

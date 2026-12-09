@@ -882,7 +882,7 @@ pub fn visit(ctx: &mut WorkerContext, group: &Group, icon: &Icon) -> Result<(), 
 mod tests {
     use super::*;
     use crate::core::i18n;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use crate::utils::apartment::Apartment;
 
     #[test]
     fn all_menu_catalog_keys_exist_in_locales() {
@@ -904,7 +904,7 @@ mod tests {
 
     #[test]
     fn load_real_category_icons_and_locate_match() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _apartment = Apartment::init_mta().expect("WinRT MTA init");
         let catalog = load_catalog().expect("failed to load embedded category icons");
         let total_categories: usize = catalog.groups.iter().map(|g| g.categories.len()).sum();
         assert_eq!(total_categories, 28);
@@ -930,7 +930,5 @@ mod tests {
         let matched = locate(&frame, hair_icon, &MENU_RECT, false).expect("hair icon not located");
         assert_eq!(matched.point.x, ox as i32 + hair_icon.definition.size / 2);
         assert_eq!(matched.point.y, oy as i32 + hair_icon.definition.size / 2);
-
-        unsafe { CoUninitialize() };
     }
 }

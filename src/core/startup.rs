@@ -1,13 +1,11 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE,
-};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows::Win32::System::Threading::{CreateMutexExW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::core::{PCWSTR, w};
+use windows::core::{Owned, PCWSTR, w};
 
 use crate::core::app_state::AppState;
 use crate::core::message::{Error, error, with_detail};
@@ -23,7 +21,7 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct State {
-    pub instance_mutex: Option<HANDLE>,
+    pub instance_mutex: Option<Owned<HANDLE>>,
 }
 
 const INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\CountingMomo.SingleInstance");
@@ -36,19 +34,19 @@ fn is_elevated() -> Result<bool, Error> {
             format!("OpenProcessToken: {}", err.code().0 as u32),
         ));
     }
+    let token = unsafe { Owned::new(token) };
 
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0u32;
     let queried = unsafe {
         GetTokenInformation(
-            token,
+            *token,
             TokenElevation,
             Some(&mut elevation as *mut _ as *mut c_void),
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut size,
         )
     };
-    let _ = unsafe { CloseHandle(token) };
 
     if let Err(err) = queried {
         return Err(with_detail(
@@ -62,7 +60,7 @@ fn is_elevated() -> Result<bool, Error> {
 pub fn prepare(state: &AppState, arguments: &[u16], show_command: i32) -> Result<Action, Error> {
     // Only use named object existence to signal a running instance.
     let mutex = match unsafe { CreateMutexExW(None, INSTANCE_MUTEX_NAME, 0, SYNCHRONIZE.0) } {
-        Ok(handle) => handle,
+        Ok(handle) => unsafe { Owned::new(handle) },
         Err(err) => {
             return Err(with_detail(
                 error("error.unexpected"),
@@ -72,7 +70,6 @@ pub fn prepare(state: &AppState, arguments: &[u16], show_command: i32) -> Result
     };
     let last_error = unsafe { GetLastError() };
     if last_error == ERROR_ALREADY_EXISTS {
-        let _ = unsafe { CloseHandle(mutex) };
         return Ok(Action::ActivateExisting);
     }
     state.startup.borrow_mut().instance_mutex = Some(mutex);
@@ -123,7 +120,5 @@ pub fn prepare(state: &AppState, arguments: &[u16], show_command: i32) -> Result
 }
 
 pub fn release_instance(state: &AppState) {
-    if let Some(handle) = state.startup.borrow_mut().instance_mutex.take() {
-        let _ = unsafe { CloseHandle(handle) };
-    }
+    state.startup.borrow_mut().instance_mutex = None;
 }

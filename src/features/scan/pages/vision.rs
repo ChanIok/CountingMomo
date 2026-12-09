@@ -437,16 +437,15 @@ pub fn locate_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use crate::utils::apartment::Apartment;
 
     #[test]
     fn load_real_hidden_question_template() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _apartment = Apartment::init_mta().expect("WinRT MTA init");
         let templates = load_templates().expect("failed to load embedded hidden_question.png");
         assert!(!templates.hidden_question.is_empty());
         let (_, dev) = templates.hidden_question.mean_std_dev();
         assert!(dev >= CONTENT_MIN_DEVIATION);
-        unsafe { CoUninitialize() };
     }
 
     #[test]

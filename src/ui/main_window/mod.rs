@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
-    ScreenToClient,
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -646,7 +645,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 let scale = 96.0 / mw.dpi as f32;
                 let lx = pt.x as f32 * scale;
                 let ly = pt.y as f32 * scale;
-                if ly >= 0.0 && ly < TITLEBAR_HEIGHT && !mw.layout.is_titlebar_button(lx, ly) {
+                if (0.0..TITLEBAR_HEIGHT).contains(&ly) && !mw.layout.is_titlebar_button(lx, ly) {
                     return LRESULT(HTCAPTION as isize);
                 }
             }
@@ -874,19 +873,18 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            composition::clear_backing(hwnd, hdc);
-            let should_paint = {
-                let mw = state.main_window.borrow();
-                !mw.graphics_failed && (mw.redraw || mw.repaint_buttons)
+            let painted = {
+                let _paint = composition::begin_paint(hwnd);
+                let should_paint = {
+                    let mw = state.main_window.borrow();
+                    !mw.graphics_failed && (mw.redraw || mw.repaint_buttons)
+                };
+                if should_paint {
+                    paint_with_recovery(state)
+                } else {
+                    Ok(())
+                }
             };
-            let painted = if should_paint {
-                paint_with_recovery(state)
-            } else {
-                Ok(())
-            };
-            let _ = unsafe { EndPaint(hwnd, &ps) };
             if let Err(err) = painted {
                 failed(state, err);
             }
@@ -1431,7 +1429,7 @@ pub fn destroy(state: &AppState) {
 mod tests {
     use super::*;
     use crate::ui::button::ThemeChoice;
-    use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+    use crate::utils::apartment::Apartment;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, SW_SHOWNOACTIVATE, SendMessageW, WindowFromPoint,
     };
@@ -1442,7 +1440,7 @@ mod tests {
 
     #[test]
     fn settings_click_and_repaint_do_not_panic_on_reentrancy() {
-        let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
+        let _apartment = Apartment::init_sta().expect("WinRT STA init");
         let state = Box::new(AppState::default());
         i18n::set_language(&state, Language::ZhCn);
         theme::initialize(&state).expect("theme init");
@@ -1666,7 +1664,7 @@ mod tests {
         unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert!(!state.main_window.borrow().graphics_failed);
 
+        theme::shutdown(&state);
         destroy(&state);
-        unsafe { RoUninitialize() };
     }
 }

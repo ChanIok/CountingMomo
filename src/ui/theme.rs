@@ -67,6 +67,20 @@ pub struct State {
     pub colors: Palette,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(notification) = self.notification.take() {
+            notification
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .hwnd = 0;
+        }
+        if let (Some(token), Some(settings)) = (self.changed.take(), self.settings.as_ref()) {
+            let _ = settings.RemoveColorValuesChanged(token);
+        }
+    }
+}
+
 const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }

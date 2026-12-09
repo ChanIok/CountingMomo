@@ -34,7 +34,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
-use windows::core::{Error as WinError, HSTRING, Interface};
+use windows::core::{Error as WinError, HSTRING, Interface, Owned};
 
 use crate::core::{Error, error, with_detail};
 use crate::features::scan::capture::comparison::ComparisonState;
@@ -89,15 +89,16 @@ pub struct CaptureState {
     pub awaiting_target_size: bool,
     pub frame_ready: Option<HANDLE>,
     pub frame_token: Option<i64>,
-    pub device: Option<ID3D11Device>,
-    pub context: Option<ID3D11DeviceContext>,
-    pub staging: Option<ID3D11Texture2D>,
-    pub comparison: ComparisonState,
-    pub runtime_device: Option<IDirect3DDevice>,
     pub pool_size: SizeInt32,
-    pub item: Option<GraphicsCaptureItem>,
-    pub pool: Option<Direct3D11CaptureFramePool>,
+    // Drop capture dependents before the underlying D3D11/WinRT devices.
     pub session: Option<GraphicsCaptureSession>,
+    pub pool: Option<Direct3D11CaptureFramePool>,
+    pub item: Option<GraphicsCaptureItem>,
+    pub comparison: ComparisonState,
+    pub staging: Option<ID3D11Texture2D>,
+    pub context: Option<ID3D11DeviceContext>,
+    pub runtime_device: Option<IDirect3DDevice>,
+    pub device: Option<ID3D11Device>,
 }
 
 fn win_err(op: &str, err: WinError) -> Error {
@@ -302,6 +303,14 @@ where
     unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
         .map_err(|e| win_err("capture_read", e))?;
 
+    struct UnmapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+    impl Drop for UnmapGuard<'_> {
+        fn drop(&mut self) {
+            unsafe { self.0.Unmap(self.1, 0) };
+        }
+    }
+    let _unmap = UnmapGuard(context, staging);
+
     let row_pitch = mapped.RowPitch as usize;
     let total_bytes = row_pitch * (settings.height as usize);
     let src_slice = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes) };
@@ -311,7 +320,7 @@ where
         src_slice,
         row_pitch,
     );
-    unsafe { context.Unmap(staging, 0) };
+    drop(_unmap);
 
     Ok(Some(Frame {
         source_time: source,
@@ -465,24 +474,24 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
 
         let frame_ready = unsafe { CreateEventW(None, false, false, None) }
             .map_err(|e| win_err("capture_start", e))?;
+        let frame_ready = unsafe { Owned::new(frame_ready) };
 
         let mut callback_signal = HANDLE::default();
-        if let Err(err) = unsafe {
+        unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
-                frame_ready,
+                *frame_ready,
                 GetCurrentProcess(),
                 &mut callback_signal,
                 EVENT_MODIFY_STATE.0,
                 false,
                 DUPLICATE_HANDLE_OPTIONS(0),
             )
-        } {
-            let _ = unsafe { CloseHandle(frame_ready) };
-            return Err(win_err("capture_start", err));
         }
+        .map_err(|e| win_err("capture_start", e))?;
         let callback_signal = OwnedEventHandle(callback_signal);
 
+        let frame_ready = Owned::into_raw(frame_ready);
         ctx.capture.frame_ready = Some(frame_ready);
         *ctx.control.frame_ready.lock().unwrap() = Some(SafeHandle(frame_ready));
         ctx.capture.hwnd = hwnd;
@@ -524,12 +533,15 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         let runtime_device: IDirect3DDevice = inspectable
             .cast()
             .map_err(|e| win_err("capture_start", e))?;
+        ctx.capture.runtime_device = Some(runtime_device.clone());
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| win_err("capture_start", e))?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForWindow(hwnd) }.map_err(|e| win_err("capture_start", e))?;
         let pool_size = item.Size().map_err(|e| win_err("capture_start", e))?;
+        ctx.capture.pool_size = pool_size;
+        ctx.capture.item = Some(item.clone());
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &runtime_device,
@@ -538,6 +550,7 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             pool_size,
         )
         .map_err(|e| win_err("capture_start", e))?;
+        ctx.capture.pool = Some(pool.clone());
 
         let handler = TypedEventHandler::new(move |_, _| {
             callback_signal.signal();
@@ -546,23 +559,18 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         let frame_token = pool
             .FrameArrived(&handler)
             .map_err(|e| win_err("capture_start", e))?;
+        ctx.capture.frame_token = Some(frame_token);
 
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|e| win_err("capture_start", e))?;
+        ctx.capture.session = Some(session.clone());
         session
             .SetIsCursorCaptureEnabled(false)
             .map_err(|e| win_err("capture_start", e))?;
         session
             .StartCapture()
             .map_err(|e| win_err("capture_start", e))?;
-
-        ctx.capture.runtime_device = Some(runtime_device);
-        ctx.capture.pool_size = pool_size;
-        ctx.capture.item = Some(item);
-        ctx.capture.pool = Some(pool);
-        ctx.capture.frame_token = Some(frame_token);
-        ctx.capture.session = Some(session);
         Ok(())
     })();
 
