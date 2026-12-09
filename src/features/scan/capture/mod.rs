@@ -2,6 +2,7 @@ pub mod comparison;
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Foundation::Metadata::ApiInformation;
@@ -12,33 +13,28 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{
-    CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, GetLastError, HANDLE, HWND, POINT,
-    RECT, WAIT_FAILED, WAIT_TIMEOUT,
-};
+use windows::Win32::Foundation::{GetLastError, HWND, POINT, RECT, WAIT_FAILED, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, SetEvent, WaitForSingleObject,
-};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
-use windows::core::{Error as WinError, HSTRING, Interface, Owned};
+use windows::core::{Error as WinError, HSTRING, Interface};
 
 use crate::core::{Error, error, with_detail};
 use crate::features::scan::capture::comparison::ComparisonState;
-use crate::features::scan::state::{SafeHandle, ScanControl, WorkerContext};
+use crate::features::scan::state::{EventHandle, ScanControl, WorkerContext};
 use crate::features::scan::types::BoxRect;
 use crate::vision::{BgrImage, Rect};
 
@@ -62,22 +58,49 @@ pub struct Frame {
     pub bgr: BgrImage,
 }
 
-struct OwnedEventHandle(HANDLE);
+/// Scoped read-only D3D11 resource mapping that always calls `Unmap` on drop.
+pub(super) struct MappedRead<'a> {
+    context: &'a ID3D11DeviceContext,
+    resource: &'a ID3D11Resource,
+    mapped: D3D11_MAPPED_SUBRESOURCE,
+}
 
-unsafe impl Send for OwnedEventHandle {}
-unsafe impl Sync for OwnedEventHandle {}
+impl<'a> MappedRead<'a> {
+    pub(super) fn map(
+        context: &'a ID3D11DeviceContext,
+        resource: &'a ID3D11Resource,
+    ) -> windows::core::Result<Self> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
+        Ok(Self {
+            context,
+            resource,
+            mapped,
+        })
+    }
 
-impl OwnedEventHandle {
-    fn signal(&self) {
-        let _ = unsafe { SetEvent(self.0) };
+    pub(super) fn row_pitch(&self) -> usize {
+        self.mapped.RowPitch as usize
+    }
+
+    pub(super) fn as_bytes(&self, len: usize) -> Option<&[u8]> {
+        if self.mapped.pData.is_null() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(self.mapped.pData as *const u8, len) })
+    }
+
+    pub(super) fn read_u32(&self) -> Option<u32> {
+        if self.mapped.pData.is_null() {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(self.mapped.pData as *const u32) })
     }
 }
 
-impl Drop for OwnedEventHandle {
+impl Drop for MappedRead<'_> {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            let _ = unsafe { CloseHandle(self.0) };
-        }
+        unsafe { self.context.Unmap(self.resource, 0) };
     }
 }
 
@@ -87,7 +110,7 @@ pub struct CaptureState {
     pub settings: Settings,
     pub last_source_time: i64,
     pub awaiting_target_size: bool,
-    pub frame_ready: Option<HANDLE>,
+    pub frame_ready: Option<Arc<EventHandle>>,
     pub frame_token: Option<i64>,
     pub pool_size: SizeInt32,
     // Drop capture dependents before the underlying D3D11/WinRT devices.
@@ -299,28 +322,23 @@ where
 
     let context = capture.context.as_ref().unwrap();
     let staging = capture.staging.as_ref().unwrap();
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .map_err(|e| win_err("capture_read", e))?;
+    let mapped = MappedRead::map(context, staging).map_err(|e| win_err("capture_read", e))?;
 
-    struct UnmapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
-    impl Drop for UnmapGuard<'_> {
-        fn drop(&mut self) {
-            unsafe { self.0.Unmap(self.1, 0) };
-        }
-    }
-    let _unmap = UnmapGuard(context, staging);
-
-    let row_pitch = mapped.RowPitch as usize;
-    let total_bytes = row_pitch * (settings.height as usize);
-    let src_slice = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes) };
-    let bgr = BgrImage::from_bgra_pitched(
-        settings.width as usize,
-        settings.height as usize,
-        src_slice,
-        row_pitch,
-    );
-    drop(_unmap);
+    let width = settings.width as usize;
+    let height = settings.height as usize;
+    let row_pitch = mapped.row_pitch();
+    let min_pitch = width
+        .checked_mul(4)
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_pitch_overflow"))?;
+    let total_bytes = row_pitch
+        .checked_mul(height)
+        .filter(|_| row_pitch >= min_pitch)
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_invalid_pitch"))?;
+    let src_slice = mapped
+        .as_bytes(total_bytes)
+        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_null_map"))?;
+    let bgr = BgrImage::from_bgra_pitched(width, height, src_slice, row_pitch);
+    drop(mapped);
 
     Ok(Some(Frame {
         source_time: source,
@@ -472,28 +490,12 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             ));
         }
 
-        let frame_ready = unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|e| win_err("capture_start", e))?;
-        let frame_ready = unsafe { Owned::new(frame_ready) };
+        let frame_ready =
+            Arc::new(EventHandle::create_auto_reset().map_err(|e| win_err("capture_start", e))?);
+        let callback_signal = Arc::clone(&frame_ready);
 
-        let mut callback_signal = HANDLE::default();
-        unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                *frame_ready,
-                GetCurrentProcess(),
-                &mut callback_signal,
-                EVENT_MODIFY_STATE.0,
-                false,
-                DUPLICATE_HANDLE_OPTIONS(0),
-            )
-        }
-        .map_err(|e| win_err("capture_start", e))?;
-        let callback_signal = OwnedEventHandle(callback_signal);
-
-        let frame_ready = Owned::into_raw(frame_ready);
-        ctx.capture.frame_ready = Some(frame_ready);
-        *ctx.control.frame_ready.lock().unwrap() = Some(SafeHandle(frame_ready));
+        ctx.capture.frame_ready = Some(Arc::clone(&frame_ready));
+        *ctx.control.frame_ready.lock().unwrap() = Some(frame_ready);
         ctx.capture.hwnd = hwnd;
         ctx.capture.settings = settings;
         ctx.capture.awaiting_target_size = true;
@@ -599,9 +601,12 @@ where
             "capture_not_started",
         ));
     }
-    let frame_ready = capture
-        .frame_ready
-        .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?;
+    let frame_ready = Arc::clone(
+        capture
+            .frame_ready
+            .as_ref()
+            .ok_or_else(|| with_detail(error("error.unexpected"), "capture_not_started"))?,
+    );
 
     capture.comparison.stable_since_source = 0;
     capture.comparison.stable_since_wall = None;
@@ -637,7 +642,7 @@ where
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(50));
         let millis = remaining.as_millis().max(1) as u32;
-        let waited = unsafe { WaitForSingleObject(frame_ready, millis) };
+        let waited = unsafe { WaitForSingleObject(frame_ready.raw(), millis) };
         if waited == WAIT_TIMEOUT {
             // Remote streams (e.g. Moonlight) pause frame delivery once the image stops changing.
             let idle_ready = !capture.comparison.awaiting_change
@@ -700,9 +705,7 @@ pub fn stop(capture: &mut CaptureState, ctrl: &ScanControl) -> Result<(), Error>
         let mut guard = ctrl.frame_ready.lock().unwrap();
         *guard = None;
     }
-    if let Some(handle) = capture.frame_ready.take() {
-        let _ = unsafe { CloseHandle(handle) };
-    }
+    capture.frame_ready = None;
 
     match failure {
         Some(err) => Err(err),

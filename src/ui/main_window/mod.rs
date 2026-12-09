@@ -174,6 +174,24 @@ impl Default for State {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // Detach GWLP_USERDATA before DestroyWindow so synchronous WM_DESTROY / WM_NCDESTROY
+            // cannot re-enter &AppState while AppState is being dropped.
+            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
+            self.buttons = button::State::default();
+            if unsafe { GetCapture() } == self.hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            self.composition = composition::Host::default();
+            let _ = unsafe { KillTimer(Some(self.hwnd), 1) };
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
 fn window_size_for_dpi(dpi: u32) -> (i32, i32) {
     let w = unsafe { MulDiv(WINDOW_WIDTH as i32, dpi as i32, 96) };
     let h = unsafe { MulDiv(WINDOW_HEIGHT as i32, dpi as i32, 96) };
@@ -567,8 +585,9 @@ fn paint_with_recovery(state: &AppState) -> Result<(), Error> {
 
 fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let mut state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AppState;
-    if message == WM_NCCREATE {
-        let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+    if message == WM_NCCREATE
+        && let Some(create) = unsafe { (lparam.0 as *const CREATESTRUCTW).as_ref() }
+    {
         state_ptr = create.lpCreateParams as *const AppState;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
         if !state_ptr.is_null() {
@@ -927,6 +946,9 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
+            let Some(info) = (unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() }) else {
+                return LRESULT(0);
+            };
             let dpi = state.main_window.borrow().dpi;
             let (mut w, mut h) = window_size_for_dpi(dpi);
             let mut monitor = MONITORINFO {
@@ -938,7 +960,6 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 w = w.min(monitor.rcWork.right - monitor.rcWork.left);
                 h = h.min(monitor.rcWork.bottom - monitor.rcWork.top);
             }
-            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             info.ptMinTrackSize.x = w;
             info.ptMinTrackSize.y = h;
             info.ptMaxTrackSize.x = w;
@@ -946,9 +967,11 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            let Some(suggested) = (unsafe { (lparam.0 as *const RECT).as_ref() }) else {
+                return LRESULT(0);
+            };
             let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
             state.main_window.borrow_mut().dpi = new_dpi;
-            let suggested = unsafe { &*(lparam.0 as *const RECT) };
             let (w, h) = window_size_for_dpi(new_dpi);
             let _ = unsafe {
                 SetWindowPos(
@@ -1663,6 +1686,12 @@ mod tests {
         );
         unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert!(!state.main_window.borrow().graphics_failed);
+
+        // Null lparam pointers on WM_GETMINMAXINFO / WM_DPICHANGED must not dereference.
+        unsafe {
+            SendMessageW(hwnd, WM_GETMINMAXINFO, Some(WPARAM(0)), Some(LPARAM(0)));
+            SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
 
         theme::shutdown(&state);
         destroy(&state);

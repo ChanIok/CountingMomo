@@ -5,6 +5,8 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::core::Owned;
 
 use crate::core::Error;
 use crate::features::result::{Categories, ExportData};
@@ -16,11 +18,29 @@ use crate::features::scan::types::{CategorySummary, Outcome, Phase, Progress, Sc
 use crate::features::window::{SavedWindow, Target};
 use crate::vision::BgrImage;
 
-#[derive(Debug, Clone, Copy)]
-pub struct SafeHandle(pub HANDLE);
+/// Thread-safe RAII wrapper for a Win32 kernel event handle.
+///
+/// Shared via `Arc<EventHandle>` across the capture worker, `ScanControl`, and the WGC
+/// `FrameArrived` callback so `CloseHandle` runs only after every waiter and signaler drops.
+pub struct EventHandle(Owned<HANDLE>);
 
-unsafe impl Send for SafeHandle {}
-unsafe impl Sync for SafeHandle {}
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+
+impl EventHandle {
+    pub fn create_auto_reset() -> windows::core::Result<Self> {
+        let handle = unsafe { CreateEventW(None, false, false, None) }?;
+        Ok(Self(unsafe { Owned::new(handle) }))
+    }
+
+    pub fn signal(&self) {
+        let _ = unsafe { SetEvent(*self.0) };
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        *self.0
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -132,7 +152,7 @@ pub struct ScanChannel {
 
 pub struct ScanControl {
     pub stop: AtomicBool,
-    pub frame_ready: Mutex<Option<SafeHandle>>,
+    pub frame_ready: Mutex<Option<Arc<EventHandle>>>,
     pub channel: Mutex<ScanChannel>,
     pub notify_hwnd: AtomicIsize,
     pub stop_key: AtomicI32,
