@@ -510,6 +510,8 @@ fn failure_reason(state: &AppState, err: &Error) -> String {
         "error.catalog.unavailable" => "scan.overlay_error.catalog_unavailable",
         "error.game.not_running" => "scan.overlay_error.game_not_running",
         "error.network.update_failed" => "scan.overlay_error.network_update_failed",
+        "error.page.compendium_clothing_tab" => "scan.overlay_error.compendium_clothing_tab",
+        "error.page.frame_timeout" => "scan.overlay_error.frame_timeout",
         "error.page.not_found" => "scan.overlay_error.page_not_found",
         "error.scan.interrupted" => "scan.overlay_error.interrupted",
         "error.storage.write_failed" => "scan.overlay_error.storage_write_failed",
@@ -777,15 +779,26 @@ mod tests {
     }
 
     #[test]
-    fn page_not_found_uses_short_reason_only_in_the_overlay() {
+    fn compendium_entry_errors_use_short_reasons_in_the_overlay() {
         let state = AppState::default();
         i18n::set_language(&state, i18n::Language::ZhCn);
-        let err = error_with("error.page.not_found", vec![text_key("mode.sketches")]);
+        let err = error_with(
+            "error.page.not_found",
+            vec![text_key("scan.page.compendium_search")],
+        );
 
-        assert_eq!(failure_reason(&state, &err), "未识别到「设计图」页面");
+        assert_eq!(failure_reason(&state, &err), "未识别到「检索」页面");
         assert_eq!(
             i18n::tr_user_error(&state, &err),
-            "未识别到「设计图」页面，请在游戏中打开该页面后重试。"
+            "未识别到「检索」页面，请在游戏中打开该页面后重试。"
+        );
+        assert_eq!(
+            failure_reason(&state, &error("error.page.compendium_clothing_tab")),
+            "请切到「服装图鉴」"
+        );
+        assert_eq!(
+            failure_reason(&state, &error("error.page.frame_timeout")),
+            "等待游戏画面超时"
         );
     }
 
