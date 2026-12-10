@@ -1,3 +1,4 @@
+mod layout;
 pub mod painter;
 
 use std::ffi::c_void;
@@ -38,8 +39,6 @@ use crate::ui::theme;
 use crate::utils::string::to_wide;
 
 const CLASS_NAME: PCWSTR = w!("CountingMomoStatusWindow");
-const CARD_WIDTH: i32 = 336;
-const ACTIVE_HEIGHT: i32 = 112;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CategoryProgress {
@@ -61,6 +60,14 @@ impl CategoryProgress {
     fn fraction(self) -> f32 {
         self.completed as f32 / self.total as f32
     }
+}
+
+fn progress_text(state: &AppState, progress: CategoryProgress) -> String {
+    i18n::tr_with(
+        state,
+        "scan.overlay_progress",
+        vec![arg(progress.completed), arg(progress.total)],
+    )
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -90,6 +97,7 @@ pub struct State {
     pub mode: ScanMode,
     pub last_status: Phase,
     view: View,
+    layout: layout::Layout,
     pub composition: composition::Host,
     pub indicator: composition::Layer,
     pub buttons: button::State,
@@ -108,6 +116,7 @@ impl Default for State {
             mode: ScanMode::Compendium,
             last_status: Phase::Ready,
             view: View::default(),
+            layout: layout::Layout::default(),
             composition: composition::Host::default(),
             indicator: composition::Layer::default(),
             buttons: button::State::default(),
@@ -144,7 +153,7 @@ fn position(anchor: HWND, dpi: u32, height: i32) -> Option<RECT> {
     if !unsafe { GetMonitorInfoW(hmon, &mut monitor) }.as_bool() {
         return None;
     }
-    let width = unsafe { MulDiv(CARD_WIDTH, dpi as i32, 96) };
+    let width = unsafe { MulDiv(layout::CARD_WIDTH as i32, dpi as i32, 96) };
     let height = unsafe { MulDiv(height, dpi as i32, 96) };
     let margin = unsafe { MulDiv(16, dpi as i32, 96) };
     let right = monitor.rcWork.right - margin;
@@ -417,6 +426,7 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     }
 
     let title = to_wide(&i18n::tr(state, "app.status_title"));
+    let initial_height = layout::measure(state, &View::default()).height.ceil() as i32;
     unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -425,8 +435,8 @@ pub fn create(state: &AppState) -> Result<(), Error> {
             WS_POPUP,
             0,
             0,
-            CARD_WIDTH,
-            ACTIVE_HEIGHT,
+            layout::CARD_WIDTH as i32,
+            initial_height,
             None,
             None,
             Some(instance.into()),
@@ -676,7 +686,8 @@ pub fn refresh(state: &AppState, finished: bool) {
         warning,
         copied,
     };
-    let height = painter::card_height(state, &view);
+    let next_layout = layout::measure(state, &view);
+    let height = next_layout.height.ceil() as i32;
     let Some(rect) = position(anchor, dpi, height) else {
         hide(state);
         return;
@@ -684,8 +695,9 @@ pub fn refresh(state: &AppState, finished: bool) {
 
     {
         let mut sw = state.status_window.borrow_mut();
-        if sw.view != view {
+        if sw.view != view || sw.layout != next_layout {
             sw.view = view;
+            sw.layout = next_layout;
             sw.redraw = true;
         }
     }
