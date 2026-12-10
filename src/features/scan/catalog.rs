@@ -1811,12 +1811,11 @@ pub fn detect_scrollbar(
             / 3.0
     };
     let bg_at = |x: f64, y: f64| -> f64 {
-        let left = sample_luma_design(bgr, ui, x - 12.0, y);
-        if ui.px(x + 10.0) < (bgr.width() as f64 - 1.0) {
-            0.5 * (left + sample_luma_design(bgr, ui, x + 10.0, y))
-        } else {
-            left
-        }
+        // A local glint on one side must not hide a continuous thumb.
+        let mut samples =
+            [-16.0, -12.0, -8.0, 8.0, 12.0, 16.0].map(|dx| sample_luma_design(bgr, ui, x + dx, y));
+        samples.sort_unstable_by(f64::total_cmp);
+        (samples[2] + samples[3]) * 0.5
     };
 
     let mut best_x = center_x;
@@ -3286,6 +3285,35 @@ pub(crate) mod tests {
             s_grad > 0.98 && s_grad > s_flat + 0.20,
             "gradient bg should beat flat bg on faint icon: grad={s_grad:.3}, flat={s_flat:.3}"
         );
+    }
+
+    #[test]
+    fn scrollbar_thumb_stays_continuous_beside_a_glint_in_a_tall_viewport() {
+        let ui = UiTransform::new(960, 3840);
+        let (w, h) = (ui.width as usize, ui.height as usize);
+        let bottom_y = ui.design_h - 67.0;
+
+        for (thumb_end, at_bottom) in [(7214, false), (7594, true)] {
+            let mut raw = vec![190; w * h * 3];
+            for y in 63..=thumb_end / 2 {
+                let value = if y < 2399 { 145 } else { 214 };
+                for x in 939..=941 {
+                    let start = (y * w + x) * 3;
+                    raw[start..start + 3].fill(value);
+                }
+            }
+            // The glint is brighter than the thumb but does not overlap it.
+            for y in 3700..=3711 {
+                let start = (y * w + 933) * 3;
+                raw[start..start + 9].fill(234);
+            }
+
+            let image = BgrImage::from_raw(w, h, raw);
+            let sb = detect_scrollbar(&image, &ui, 1879.0, 100.0, bottom_y);
+            assert!(sb.present);
+            assert_eq!(sb.last_thumb_y, thumb_end as f64);
+            assert_eq!(sb.at_bottom, at_bottom);
+        }
     }
 
     #[test]
