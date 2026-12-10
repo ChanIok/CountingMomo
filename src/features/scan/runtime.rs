@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::core::Error;
 use crate::features::catalog_update;
 use crate::features::scan::capture;
-use crate::features::scan::catalog::{self, CatalogStatus};
+use crate::features::scan::catalog::{self, AppVersion, CatalogStatus};
 use crate::features::scan::control;
 use crate::features::scan::layout;
 use crate::features::scan::menu::{self, Catalog, Group, Icon};
@@ -12,6 +12,7 @@ use crate::features::scan::progress::publish_progress;
 use crate::features::scan::state::{ScanControl, Session, WorkerContext};
 use crate::features::scan::types::{CategorySummary, Stage};
 use crate::features::window;
+use crate::utils::file;
 
 const FRAME_TIMEOUT: f64 = 8.0;
 const STABLE_SECONDS: f64 = 0.25;
@@ -90,6 +91,18 @@ pub fn prepare_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
 
 /// Prepare game window for Sketches / Rejuvenate modes (tall borderless vertical layout).
 pub fn prepare_catalog_window(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
+    // Fail fast when a cached catalog check already established that the latest catalog requires a
+    // newer executable, preventing scans against stale local data.
+    let current_exe = AppVersion::current();
+    if let Ok(data_dir) = file::data_directory()
+        && let Some(req) = catalog_update::pending_exe_update(&data_dir, current_exe)
+    {
+        return Err(fail(
+            &ctx.control,
+            catalog::exe_too_old_error(&req, current_exe),
+        ));
+    }
+
     // Load or automatically download catalog before touching or activating the game window.
     let loaded = match catalog::load() {
         Ok(cat) => cat,

@@ -11,7 +11,7 @@ use crate::features::scan::{Phase, ScanMode, Stage};
 use crate::ui::button::{self, Accessory, Action, Glyph, Spec, Style, ThemeChoice};
 use crate::ui::composition;
 use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, Weight, point_f, rect_f};
-use crate::ui::main_window::layout::{METRIC_CARD_HEIGHT, WARNING_FONT_SIZE};
+use crate::ui::main_window::layout::{self, METRIC_CARD_HEIGHT, WARNING_FONT_SIZE};
 use crate::ui::main_window::{Page, State};
 use crate::ui::theme::{self, Palette, radius};
 
@@ -179,21 +179,17 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
 
     // Titlebar controls (conditional Update -> Settings -> Minimize -> Close).
     if layout.title_update.right > layout.title_update.left {
-        let (action, enabled) = if view.exe_update_required.is_some() {
-            (Action::OpenReleases, true)
-        } else {
-            (Action::RefreshCatalog, !active && !view.catalog_checking)
-        };
         push(Spec {
-            action,
-            label: i18n::tr(state, "action.update"),
+            action: Action::InstallAppUpdate,
+            label: layout::title_update_label(state, view),
             bounds: layout.title_update,
             clip: full_clip,
             style: Style::TitleUpdate,
             align: Alignment::Center,
             on_canvas: true,
-            enabled,
-            focused: view.focused == action,
+            enabled: !active && !view.app_updating && !view.app_update_checking,
+            selected: view.app_updating,
+            focused: view.focused == Action::InstallAppUpdate,
             ..Default::default()
         });
     }
@@ -313,7 +309,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                         clip: full_clip,
                         style: Style::Primary,
                         align: Alignment::Center,
-                        enabled: true,
+                        enabled: !view.app_updating,
                         focused: view.focused == Action::Primary,
                         ..Default::default()
                     });
@@ -399,7 +395,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                         clip: full_clip,
                         style: Style::Ghost,
                         align: Alignment::Center,
-                        enabled: true,
+                        enabled: !view.app_updating,
                         focused: view.focused == Action::Secondary,
                         subtle_text: true,
                         ..Default::default()
@@ -456,7 +452,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                         clip: full_clip,
                         style: Style::Primary,
                         align: Alignment::Center,
-                        enabled: true,
+                        enabled: !view.app_updating,
                         focused: view.focused == Action::Primary,
                         ..Default::default()
                     });
@@ -465,6 +461,19 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
         }
         Page::Details => {}
         Page::Settings => {
+            push(Spec {
+                action: Action::CheckAppUpdate,
+                label: layout::settings_version_label(state, view),
+                bounds: layout.settings_version_btn,
+                clip: full_clip,
+                style: Style::Ghost,
+                align: Alignment::Center,
+                enabled: !active && !view.app_updating && !view.app_update_checking,
+                focused: view.focused == Action::CheckAppUpdate,
+                subtle_text: true,
+                ..Default::default()
+            });
+
             let themes = [
                 (ThemeChoice::System, "settings.theme_system"),
                 (ThemeChoice::Light, "settings.theme_light"),
@@ -531,7 +540,7 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                 clip: full_clip,
                 style: Style::Secondary,
                 align: Alignment::Center,
-                enabled: !active && !view.catalog_checking,
+                enabled: !active && !view.catalog_checking && !view.app_updating,
                 selected: view.catalog_checking,
                 focused: view.focused == Action::RefreshCatalog,
                 ..Default::default()
@@ -1014,17 +1023,23 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                         Page::Settings => {
                             draw_island(target, layout.full_island, &colors, px);
 
-                            let version_text = format!("v{}", env!("COUNTING_MOMO_VERSION"));
-                            drawing::text_tabular(
-                                state,
-                                target,
-                                &version_text,
-                                layout.subpage_meta,
-                                12.0,
-                                colors.subtle,
-                                Alignment::Trailing,
-                                Weight::Normal,
-                            );
+                            if !view.app_update_note.is_empty() {
+                                let note_color = if view.app_update_note_warn {
+                                    colors.warn_fg
+                                } else {
+                                    colors.muted
+                                };
+                                drawing::text_single_line(
+                                    state,
+                                    target,
+                                    &view.app_update_note,
+                                    layout.settings_version_note,
+                                    12.0,
+                                    note_color,
+                                    Alignment::Trailing,
+                                    DEFAULT_FONT,
+                                );
+                            }
 
                             let labels = [
                                 "settings.theme",

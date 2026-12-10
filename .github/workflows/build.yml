@@ -23,6 +23,7 @@ jobs:
       release_tag: ${{ steps.version.outputs.release_tag }}
       package_name: ${{ steps.version.outputs.package_name }}
       portable_artifact_id: ${{ steps.upload_zip.outputs.artifact-id }}
+      checksums_artifact_id: ${{ steps.upload_checksums.outputs.artifact-id }}
     defaults:
       run:
         shell: pwsh
@@ -96,6 +97,14 @@ jobs:
           archive: false
           if-no-files-found: error
 
+      - name: Upload SHA256SUMS
+        id: upload_checksums
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/SHA256SUMS.txt
+          archive: false
+          if-no-files-found: error
+
       - name: Upload debug symbols
         uses: actions/upload-artifact@v7
         with:
@@ -118,6 +127,35 @@ jobs:
           path: dist
           skip-decompress: true
 
+      - name: Download SHA256SUMS
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.checksums_artifact_id }}
+          path: dist
+          skip-decompress: true
+
+      - name: Upload release files to Cloudflare R2
+        shell: pwsh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_ENDPOINT_URL: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+        run: |
+          $dest = "s3://$env:R2_BUCKET_NAME/counting-momo/releases/$env:RELEASE_TAG"
+          aws s3 cp "dist/$env:PACKAGE_NAME" "$dest/$env:PACKAGE_NAME"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to upload $env:PACKAGE_NAME to R2."
+          }
+          aws s3 cp "dist/SHA256SUMS.txt" "$dest/SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to upload SHA256SUMS.txt to R2."
+          }
+          Write-Host "Uploaded release files to R2: $dest"
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
@@ -125,5 +163,9 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           RELEASE_ASSET: dist/${{ needs.build.outputs.package_name }}
+          CHECKSUMS_ASSET: dist/SHA256SUMS.txt
         run: |
-          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET --repo $env:GITHUB_REPOSITORY --verify-tag --title $env:RELEASE_VERSION --generate-notes
+          gh release create $env:RELEASE_TAG $env:RELEASE_ASSET $env:CHECKSUMS_ASSET --repo $env:GITHUB_REPOSITORY --verify-tag --title $env:RELEASE_VERSION --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish GitHub Release $env:RELEASE_TAG."
+          }

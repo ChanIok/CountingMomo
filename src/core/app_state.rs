@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use crate::core::{i18n, startup};
-use crate::features::{catalog_update, result, scan, settings, window};
+use crate::features::{app_update, catalog_update, result, scan, settings, window};
 use crate::ui::{main_window, shared_render_resources, status_window, theme};
 
 #[derive(Default)]
@@ -13,6 +13,7 @@ pub struct AppState {
     pub main_window: RefCell<main_window::State>,
     pub shared_render_resources: RefCell<shared_render_resources::State>,
     pub scan: RefCell<scan::State>,
+    pub app_update: RefCell<app_update::State>,
     pub catalog_update: RefCell<catalog_update::State>,
     pub window: RefCell<window::State>,
     pub result: RefCell<result::State>,
