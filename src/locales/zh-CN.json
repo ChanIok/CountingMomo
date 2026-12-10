@@ -153,7 +153,7 @@
   "settings.theme": "外观",
   "settings.theme_dark": "深色",
   "settings.theme_light": "浅色",
-  "settings.theme_system": "跟随系统",
+  "settings.theme_system": "系统",
   "summary.elapsed_min": "{0} 分 {1} 秒",
   "summary.elapsed_sec": "{0} 秒",
   "summary.glowed_up": "已焕新",

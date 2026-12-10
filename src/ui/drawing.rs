@@ -430,6 +430,11 @@ pub fn single_line_width(state: &AppState, value: &str, size: f32) -> Option<f32
     Some(metrics.widthIncludingTrailingWhitespace.ceil())
 }
 
+pub fn single_line_height(state: &AppState, size: f32) -> Option<f32> {
+    let (_, metrics) = measure_text(state, "Ag", size, None)?;
+    Some(metrics.height.ceil())
+}
+
 fn measure_text(
     state: &AppState,
     value: &str,
