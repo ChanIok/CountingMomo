@@ -11,8 +11,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionDevice,
-    IDCompositionEffectGroup, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice2, IDCompositionAnimation, IDCompositionDesktopDevice,
+    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionSurface, IDCompositionTarget,
+    IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
@@ -40,12 +41,9 @@ use crate::ui::shared_render_resources;
 
 pub struct Node {
     pub visual: Option<IDCompositionVisual2>,
-    pub effect: Option<IDCompositionEffectGroup>,
-    pub from: f32,
-    pub to: f32,
-    pub duration: f64,
-    pub started: i64,
-    pub pulsing: bool,
+    effect: Option<IDCompositionEffectGroup>,
+    opacity: Transition,
+    pulsing: bool,
 }
 
 impl Default for Node {
@@ -53,10 +51,7 @@ impl Default for Node {
         Self {
             visual: None,
             effect: None,
-            from: 1.0,
-            to: 1.0,
-            duration: 0.0,
-            started: 0,
+            opacity: Transition::settled(1.0),
             pulsing: false,
         }
     }
@@ -120,18 +115,112 @@ impl Drop for SurfaceGuard<'_> {
     }
 }
 
-fn current_opacity(node: &Node, now: i64) -> f32 {
-    if node.duration <= 0.0 {
-        return node.to;
+#[derive(Clone, Copy)]
+pub struct Transition {
+    from: f32,
+    to: f32,
+    duration: f64,
+    started: i64,
+}
+
+impl Transition {
+    pub fn settled(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            duration: 0.0,
+            started: 0,
+        }
     }
-    let mut frequency = 1i64;
-    unsafe {
-        let _ = QueryPerformanceFrequency(&mut frequency);
+
+    pub fn retarget(self, value: f32, duration: f64) -> Option<Self> {
+        if self.to == value && (duration > 0.0 || self.duration == 0.0) {
+            return None;
+        }
+        if duration <= 0.0 {
+            return Some(Self::settled(value));
+        }
+
+        let mut now = 0;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        Some(self.retarget_at(value, duration, now))
     }
-    let elapsed = (now - node.started) as f64 / frequency as f64;
-    let t = (elapsed / node.duration).clamp(0.0, 1.0);
-    let remaining = 1.0 - t;
-    node.to + (node.from - node.to) * (remaining * remaining * remaining) as f32
+
+    fn retarget_at(self, to: f32, duration: f64, now: i64) -> Self {
+        Self {
+            from: self.value_at(now),
+            to,
+            duration,
+            started: now,
+        }
+    }
+
+    fn value_at(self, now: i64) -> f32 {
+        if self.duration <= 0.0 {
+            return self.to;
+        }
+        let mut frequency = 1;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut frequency);
+        }
+        let elapsed = (now - self.started) as f64 / frequency as f64;
+        let remaining = 1.0 - (elapsed / self.duration).clamp(0.0, 1.0);
+        self.to + (self.from - self.to) * (remaining * remaining * remaining) as f32
+    }
+
+    fn animation(self, state: &AppState, scale: f32) -> Result<IDCompositionAnimation, Error> {
+        let comp = state
+            .shared_render_resources
+            .borrow()
+            .composition
+            .clone()
+            .unwrap();
+        let animation = checked(unsafe { comp.CreateAnimation() })?;
+        let from = self.from * scale;
+        let to = self.to * scale;
+        let delta = to - from;
+        let time = self.duration as f32;
+        checked(unsafe { animation.SetAbsoluteBeginTime(self.started) })?;
+        checked(unsafe {
+            animation.AddCubic(
+                0.0,
+                from,
+                3.0 * delta / time,
+                -3.0 * delta / (time * time),
+                delta / (time * time * time),
+            )
+        })?;
+        checked(unsafe { animation.End(self.duration, to) })?;
+        Ok(animation)
+    }
+
+    pub fn apply_opacity(self, state: &AppState, nodes: &mut [&mut Node]) -> Result<(), Error> {
+        let animation = (self.duration > 0.0)
+            .then(|| self.animation(state, 1.0))
+            .transpose()?;
+        for node in nodes {
+            ensure_effect(state, node)?;
+            let effect = node.effect.as_ref().unwrap();
+            if let Some(animation) = &animation {
+                checked(unsafe { effect.SetOpacity(animation) })?;
+            } else {
+                checked(unsafe { effect.SetOpacity2(self.to) })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_offset_x(self, state: &AppState, node: &Node, scale: f32) -> Result<(), Error> {
+        let visual = node.visual.as_ref().unwrap();
+        if self.duration > 0.0 {
+            let animation = self.animation(state, scale)?;
+            checked(unsafe { visual.SetOffsetX(&animation) })
+        } else {
+            checked(unsafe { visual.SetOffsetX2(self.to * scale) })
+        }
+    }
 }
 
 pub fn initialize(state: &AppState) -> Result<(), Error> {
@@ -202,6 +291,10 @@ pub fn attach(
     }
     node.visual = Some(visual);
     Ok(())
+}
+
+pub fn detach(parent: &IDCompositionVisual2, node: &Node) -> Result<(), Error> {
+    checked(unsafe { parent.RemoveVisual(node.visual.as_ref().unwrap()) })
 }
 
 pub fn create(state: &AppState, host: &mut Host, hwnd: HWND) -> Result<(), Error> {
@@ -323,49 +416,15 @@ pub fn opacity(
     if !animations_enabled() {
         duration = 0.0;
     }
-    if !node.pulsing && node.to == value && (duration > 0.0 || node.duration == 0.0) {
+    let Some(transition) = node
+        .opacity
+        .retarget(value, duration)
+        .or_else(|| node.pulsing.then(|| Transition::settled(value)))
+    else {
         return Ok(());
-    }
-    ensure_effect(state, node)?;
-
-    let mut now = 0i64;
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut now);
-    }
-    let from = current_opacity(node, now);
-    let effect = node.effect.as_ref().unwrap();
-
-    if duration <= 0.0 {
-        duration = 0.0;
-        checked(unsafe { effect.SetOpacity2(value) })?;
-    } else {
-        let comp = state
-            .shared_render_resources
-            .borrow()
-            .composition
-            .clone()
-            .unwrap();
-        let animation = checked(unsafe { comp.CreateAnimation() })?;
-        let delta = value - from;
-        let time = duration as f32;
-        checked(unsafe { animation.SetAbsoluteBeginTime(now) })?;
-        checked(unsafe {
-            animation.AddCubic(
-                0.0,
-                from,
-                3.0 * delta / time,
-                -3.0 * delta / (time * time),
-                delta / (time * time * time),
-            )
-        })?;
-        checked(unsafe { animation.End(duration, value) })?;
-        checked(unsafe { effect.SetOpacity(&animation) })?;
-    }
-
-    node.from = from;
-    node.to = value;
-    node.duration = duration;
-    node.started = now;
+    };
+    transition.apply_opacity(state, &mut [node])?;
+    node.opacity = transition;
     node.pulsing = false;
     Ok(())
 }
@@ -499,4 +558,37 @@ pub fn begin_paint(hwnd: HWND) -> PaintGuard {
         let _ = unsafe { FillRect(dc, &client, brush) };
     }
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversing_a_transition_starts_at_its_current_value() {
+        let mut frequency = 0;
+        unsafe { QueryPerformanceFrequency(&mut frequency) }
+            .expect("performance counter frequency");
+        let start = frequency;
+        let half = frequency / 16;
+        let duration = (2 * half) as f64 / frequency as f64;
+        let opening = Transition::settled(0.0).retarget_at(1.0, duration, start);
+        let turn = start + half;
+        let closing = opening.retarget_at(0.0, duration, turn);
+
+        assert_eq!(opening.value_at(turn), 0.875);
+        assert_eq!(closing.value_at(turn), opening.value_at(turn));
+        assert!(closing.value_at(turn + half) < closing.value_at(turn));
+        assert_eq!(closing.value_at(turn + 2 * half), 0.0);
+    }
+
+    #[test]
+    fn disabling_animations_settles_an_in_flight_transition() {
+        let opening = Transition::settled(0.0).retarget_at(1.0, 0.140, 0);
+        assert!(opening.retarget(1.0, 0.140).is_none());
+
+        let settled = opening.retarget(1.0, 0.0).expect("settled transition");
+        assert_eq!(settled.value_at(0), 1.0);
+        assert!(settled.retarget(1.0, 0.0).is_none());
+    }
 }
