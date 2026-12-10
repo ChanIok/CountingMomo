@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -1283,20 +1284,27 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|_| with_detail(error("error.unexpected"), "GetModuleHandleW"))?;
 
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(window_proc),
-        hInstance: instance.into(),
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(101 as *const u16)) }
-            .unwrap_or_default(),
-        lpszClassName: CLASS_NAME,
-        ..Default::default()
-    };
-    if unsafe { RegisterClassExW(&wc) } == 0 {
+    // Destroying a window does not unregister its process-wide class.
+    static CLASS_REGISTRATION: OnceLock<Result<(), u32>> = OnceLock::new();
+    if let Err(code) = CLASS_REGISTRATION.get_or_init(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance.into(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(101 as *const u16)) }
+                .unwrap_or_default(),
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            return Err(unsafe { GetLastError().0 });
+        }
+        Ok(())
+    }) {
         return Err(with_detail(
             error("error.unexpected"),
-            "RegisterClassExW(main)",
+            format!("RegisterClassExW(main): {code}"),
         ));
     }
 
