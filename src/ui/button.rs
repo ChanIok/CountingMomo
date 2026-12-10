@@ -16,7 +16,7 @@ use windows_numerics::Vector2;
 
 use crate::core::{AppState, Error, error, with_detail};
 use crate::features::scan::ScanMode;
-use crate::ui::composition::{self, Layer, Node};
+use crate::ui::composition::{self, Layer, Node, Transition};
 use crate::ui::drawing::{self, Alignment, DEFAULT_FONT, point_f, rect_f};
 use crate::ui::theme::{self, Palette, radius};
 
@@ -131,6 +131,146 @@ pub struct Button {
     pub pressed: Layer,
     pub ink: Layer,
     pub dpi: u32,
+    switch: Option<SwitchVisual>,
+}
+
+const TRACK_WIDTH: f32 = 34.0;
+const TRACK_HEIGHT: f32 = 18.0;
+const THUMB_DIAMETER: f32 = 12.0;
+const THUMB_INSET: f32 = (TRACK_HEIGHT - THUMB_DIAMETER) * 0.5;
+const THUMB_TRAVEL: f32 = TRACK_WIDTH - 2.0 * THUMB_INSET - THUMB_DIAMETER;
+const SWITCH_DURATION: f64 = 0.140;
+
+#[derive(Default)]
+struct SwitchVisual {
+    track: Layer,
+    track_on: Layer,
+    track_hover: Layer,
+    thumb: Layer,
+    thumb_on: Layer,
+    progress: Option<Transition>,
+}
+
+impl SwitchVisual {
+    fn new(app: &AppState, ink: &Node) -> Result<Self, Error> {
+        let mut switch = Self::default();
+        composition::attach(app, &mut switch.track.node, ink.visual.as_ref())?;
+        let track = switch.track.node.visual.as_ref();
+        composition::attach(app, &mut switch.track_on.node, track)?;
+        // Tint both track states without changing the thumb's color.
+        composition::attach(app, &mut switch.track_hover.node, track)?;
+        composition::opacity(app, &mut switch.track_hover.node, 0.0, 0.0)?;
+        composition::attach(app, &mut switch.thumb.node, track)?;
+        composition::attach(
+            app,
+            &mut switch.thumb_on.node,
+            switch.thumb.node.visual.as_ref(),
+        )?;
+        Ok(switch)
+    }
+
+    fn paint(
+        &mut self,
+        app: &AppState,
+        colors: &Palette,
+        pixel_width: u32,
+        pixel_height: u32,
+        dpi: u32,
+    ) -> Result<(), Error> {
+        let px = 96.0 / dpi as f32;
+        let track_l = ((pixel_width as f32 - TRACK_WIDTH / px) * 0.5).round() * px;
+        let track_t = ((pixel_height as f32 - TRACK_HEIGHT / px) * 0.5).round() * px;
+        let track = rect_f(
+            track_l,
+            track_t,
+            track_l + TRACK_WIDTH,
+            track_t + TRACK_HEIGHT,
+        );
+        let thumb_l = track_l + THUMB_INSET;
+        let thumb_t = track_t + THUMB_INSET;
+        let thumb = rect_f(
+            thumb_l,
+            thumb_t,
+            thumb_l + THUMB_DIAMETER,
+            thumb_t + THUMB_DIAMETER,
+        );
+        // Keep the system highlight/text pair intact throughout motion in high contrast.
+        let thumb_off = if colors.high_contrast {
+            colors.accent_text
+        } else {
+            colors.muted
+        };
+        for (layer, rect, radius, color) in [
+            (
+                &mut self.track,
+                track,
+                TRACK_HEIGHT * 0.5,
+                Some(colors.tab_active),
+            ),
+            (
+                &mut self.track_on,
+                track,
+                TRACK_HEIGHT * 0.5,
+                (!colors.high_contrast).then_some(colors.accent),
+            ),
+            (
+                &mut self.track_hover,
+                track,
+                TRACK_HEIGHT * 0.5,
+                (!colors.high_contrast).then_some(colors.hover_canvas),
+            ),
+            (
+                &mut self.thumb,
+                thumb,
+                THUMB_DIAMETER * 0.5,
+                Some(thumb_off),
+            ),
+            (
+                &mut self.thumb_on,
+                thumb,
+                THUMB_DIAMETER * 0.5,
+                (!colors.high_contrast).then_some(colors.accent_text),
+            ),
+        ] {
+            composition::draw(app, layer, pixel_width, pixel_height, dpi, |target, _| {
+                if let Some(color) = color {
+                    drawing::fill(target, rect, color, radius);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        app: &AppState,
+        on: bool,
+        dpi: u32,
+        dpi_changed: bool,
+    ) -> Result<(), Error> {
+        let value = if on { 1.0 } else { 0.0 };
+        let travel_px = THUMB_TRAVEL * dpi as f32 / 96.0;
+        let next = match self.progress {
+            None => Some(Transition::settled(value)),
+            Some(progress) => {
+                let duration = if composition::animations_enabled() {
+                    SWITCH_DURATION
+                } else {
+                    0.0
+                };
+                progress.retarget(value, duration)
+            }
+        };
+        if let Some(next) = next {
+            // One timeline keeps the colors and thumb aligned when the user reverses direction.
+            next.apply_opacity(app, &mut [&mut self.track_on.node, &mut self.thumb_on.node])?;
+            next.apply_offset_x(app, &self.thumb.node, travel_px)?;
+            self.progress = Some(next);
+        } else if dpi_changed && let Some(progress) = self.progress {
+            progress.apply_offset_x(app, &self.thumb.node, travel_px)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -200,21 +340,23 @@ pub fn animate(app: &AppState, state: &mut State) -> Result<(), Error> {
     let high_contrast = theme::resolve(app).high_contrast;
     for btn in &mut state.buttons {
         let hovered = btn.spec.enabled && state.hovered == btn.spec.action;
-        let pressed = hovered && state.pressed == btn.spec.action;
+        let show_pressed = hovered
+            && state.pressed == btn.spec.action
+            && !matches!(btn.spec.accessory, Accessory::Switch(_));
 
         let hover_dur = if btn.spec.enabled {
             if hovered { 0.10 } else { 0.14 }
         } else {
             0.0
         };
-        composition::opacity(
-            app,
-            &mut btn.hover.node,
-            if hovered { 1.0 } else { 0.0 },
-            hover_dur,
-        )?;
+        let hover = if let Some(switch) = &mut btn.switch {
+            &mut switch.track_hover.node
+        } else {
+            &mut btn.hover.node
+        };
+        composition::opacity(app, hover, if hovered { 1.0 } else { 0.0 }, hover_dur)?;
 
-        let press_dur = if pressed || !btn.spec.enabled {
+        let press_dur = if show_pressed || !btn.spec.enabled {
             0.0
         } else {
             0.08
@@ -222,11 +364,11 @@ pub fn animate(app: &AppState, state: &mut State) -> Result<(), Error> {
         composition::opacity(
             app,
             &mut btn.pressed.node,
-            if pressed { 1.0 } else { 0.0 },
+            if show_pressed { 1.0 } else { 0.0 },
             press_dur,
         )?;
 
-        let soften_ink = pressed
+        let soften_ink = show_pressed
             && matches!(
                 btn.spec.style,
                 Style::Primary | Style::TitleUpdate | Style::Secondary
@@ -412,6 +554,7 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
     let bounds = rect_f(0.0, 0.0, width, height);
     let half_px = 0.5 * px;
     let close_style = spec.style == Style::Close;
+    let is_switch = matches!(spec.accessory, Accessory::Switch(_));
 
     composition::draw(
         app,
@@ -435,6 +578,9 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
         pixel_height,
         dpi,
         |target, _| {
+            if is_switch {
+                return;
+            }
             if hover_fill.a > 0.0 {
                 drawing::fill(target, bounds, hover_fill, radius);
             }
@@ -495,34 +641,7 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                 return;
             }
 
-            if let Accessory::Switch(on) = spec.accessory {
-                let track_w = 34.0;
-                let track_h = 18.0;
-                let track_l = ((width - track_w) * 0.5 * scale).round() * px;
-                let track_t = ((height - track_h) * 0.5 * scale).round() * px;
-                let track_r = track_l + track_w;
-                let track_rect = rect_f(track_l, track_t, track_r, track_t + track_h);
-                let knob_d = 12.0;
-                let knob_t = track_t + 3.0;
-                if on {
-                    drawing::fill(target, track_rect, colors.accent, track_h * 0.5);
-                    let knob_l = track_r - 3.0 - knob_d;
-                    drawing::fill(
-                        target,
-                        rect_f(knob_l, knob_t, knob_l + knob_d, knob_t + knob_d),
-                        colors.accent_text,
-                        knob_d * 0.5,
-                    );
-                } else {
-                    drawing::fill(target, track_rect, colors.tab_active, track_h * 0.5);
-                    let knob_l = track_l + 3.0;
-                    drawing::fill(
-                        target,
-                        rect_f(knob_l, knob_t, knob_l + knob_d, knob_t + knob_d),
-                        colors.muted,
-                        knob_d * 0.5,
-                    );
-                }
+            if is_switch {
                 return;
             }
 
@@ -640,7 +759,21 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
             error("error.unexpected"),
             format!("Lucide {:?}: {}", spec.glyph, err.message()),
         )
-    })
+    })?;
+
+    if is_switch {
+        if btn.switch.is_none() {
+            btn.switch = Some(SwitchVisual::new(app, &btn.ink.node)?);
+        }
+        btn.switch
+            .as_mut()
+            .unwrap()
+            .paint(app, colors, pixel_width, pixel_height, dpi)?;
+    } else if let Some(switch) = &btn.switch {
+        composition::detach(btn.ink.node.visual.as_ref().unwrap(), &switch.track.node)?;
+        btn.switch = None;
+    }
+    Ok(())
 }
 
 /// Query cursor position in logical DIPs if the cursor currently hits `hwnd`.
@@ -679,13 +812,7 @@ pub fn sync(
             .iter()
             .any(|s| s.action == state.buttons[i].spec.action);
         if !visible {
-            let visual = state.buttons[i].root.visual.as_ref().unwrap();
-            if unsafe { parent.RemoveVisual(visual) }.is_err() {
-                return Err(with_detail(
-                    error("error.unexpected"),
-                    "RemoveVisual button failed",
-                ));
-            }
+            composition::detach(parent, &state.buttons[i].root)?;
             state.buttons.remove(i);
         } else {
             i += 1;
@@ -717,10 +844,12 @@ pub fn sync(
         };
 
         let btn = &mut state.buttons[index];
+        let dpi_changed = btn.dpi != dpi;
         let changed = repaint
-            || btn.dpi != dpi
+            || dpi_changed
             || btn.spec.label != spec.label
-            || btn.spec.accessory != spec.accessory
+            || matches!(btn.spec.accessory, Accessory::Switch(_))
+                != matches!(spec.accessory, Accessory::Switch(_))
             || btn.spec.style != spec.style
             || btn.spec.glyph != spec.glyph
             || btn.spec.align != spec.align
@@ -741,7 +870,7 @@ pub fn sync(
                 > 0.01;
         let moved = !same_rect(btn.spec.bounds, spec.bounds)
             || !same_rect(btn.spec.clip, spec.clip)
-            || btn.dpi != dpi;
+            || dpi_changed;
 
         if state.pressed == spec.action
             && (moved || btn.spec.label != spec.label || btn.spec.enabled != spec.enabled)
@@ -753,6 +882,9 @@ pub fn sync(
         btn.spec = spec;
         if changed {
             paint_button(app, btn, colors, dpi)?;
+        }
+        if let (Some(switch), Accessory::Switch(on)) = (&mut btn.switch, btn.spec.accessory) {
+            switch.update(app, on, dpi, dpi_changed)?;
         }
         if moved {
             let bounds = btn.spec.bounds;
