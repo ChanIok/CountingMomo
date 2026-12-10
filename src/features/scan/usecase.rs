@@ -5,12 +5,12 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWNORMAL, ShowWi
 use windows::core::{PCWSTR, w};
 
 use crate::core::{AppState, Error, error};
-use crate::features::catalog_update;
+use crate::features::scan::catalog::{self, AppVersion, CatalogStatus};
 use crate::features::scan::control;
 use crate::features::scan::job;
 use crate::features::scan::state::Request;
 use crate::features::scan::types::{Phase, Progress, ScanMode};
-use crate::features::window;
+use crate::features::{app_update, catalog_update, window};
 use crate::ui::{button, composition, main_window, status_window};
 use crate::utils::file;
 use crate::utils::string::to_wide_os;
@@ -20,11 +20,43 @@ pub fn running(state: &AppState) -> bool {
 }
 
 pub fn start(state: &AppState) {
-    if running(state) || state.main_window.borrow().closing {
+    if running(state) || app_update::is_updating(state) || state.main_window.borrow().closing {
         return;
     }
 
     state.scan.borrow_mut().diagnostic.clear();
+    let mode = state.scan.borrow().mode;
+    if mode != ScanMode::Compendium {
+        let current_exe = AppVersion::current();
+        let known_req = state
+            .catalog_update
+            .borrow()
+            .pending_exe_update
+            .clone()
+            .or_else(|| match &state.main_window.borrow().catalog_status {
+                CatalogStatus::ExeTooOld(req) => Some(req.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                file::data_directory()
+                    .ok()
+                    .and_then(|dir| catalog_update::pending_exe_update(&dir, current_exe))
+            });
+        if let Some(req) = known_req {
+            {
+                let mut scan = state.scan.borrow_mut();
+                scan.phase = Phase::Failed;
+                scan.message = catalog::exe_too_old_error(&req, current_exe);
+                scan.save_current_session();
+            }
+            main_window::refresh(state);
+            if state.app_update.borrow().available.is_none() {
+                app_update::start_auto(state);
+            }
+            return;
+        }
+    }
+
     let root = match file::executable_directory() {
         Ok(dir) => dir,
         Err(err) => {
@@ -54,7 +86,6 @@ pub fn start(state: &AppState) {
 
     control::register_hotkey(state);
 
-    let mode = state.scan.borrow().mode;
     let request = Request {
         mode,
         hwnd: game,

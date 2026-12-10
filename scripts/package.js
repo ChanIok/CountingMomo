@@ -2,6 +2,7 @@
 "use strict";
 
 const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -99,7 +100,11 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
 
     const destination = path.join(dist, zipName);
     fs.copyFileSync(temporaryZip, destination);
+    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(destination)).digest("hex");
+    const checksumsPath = path.join(dist, "SHA256SUMS.txt");
+    fs.writeFileSync(checksumsPath, `${sha256}  ${zipName}\n`, "utf8");
     console.log(`Package created: ${destination}`);
+    console.log(`Checksums created: ${checksumsPath}`);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }

@@ -8,38 +8,23 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, HWND, LPARAM, WPARAM};
-use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LAST_MODIFIED, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows::Win32::UI::Controls::{
-    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
-    TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
-};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::PCWSTR;
 
-use crate::core::{AppState, Error, arg, error, i18n, message_with, with_detail};
-use crate::features::scan;
+use crate::core::{AppState, Error, arg, error, message_with, with_detail};
 use crate::features::scan::catalog::{
     self, AppVersion, CatalogMetadata, CatalogStatus, CatalogValidation, ExeUpdateRequirement,
     ScanCatalog,
 };
+use crate::features::{app_update, scan};
 use crate::ui::main_window;
-use crate::utils::file;
-use crate::utils::string::{to_utf16, to_wide, to_wide_os};
+use crate::utils::{file, http, string::to_wide_os};
 
 pub const CATALOG_URL: &str = "https://nuan5.pro/assets/data/counting-momo-catalog.bin";
-pub const RELEASES_URL: &str = "https://github.com/ChanIok/CountingMomo/releases";
 pub const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 const CATALOG_META_FILE: &str = "catalog.meta.json";
@@ -91,6 +76,8 @@ pub struct CacheMeta {
     pub local_generated_at: u64,
     #[serde(default)]
     pub pending_exe_update: Option<ExeUpdateRequirement>,
+    #[serde(default)]
+    pub checked_exe_version: Option<AppVersion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +145,6 @@ pub struct State {
     pub checking: bool,
     pub pending_exe_update: Option<ExeUpdateRequirement>,
     pub feedback: Feedback,
-    pub prompted_exe_update: bool,
     channel: Arc<SharedChannel>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -169,7 +155,6 @@ impl Default for State {
             checking: false,
             pending_exe_update: None,
             feedback: Feedback::None,
-            prompted_exe_update: false,
             channel: Arc::new(SharedChannel::default()),
             worker: None,
         }
@@ -197,6 +182,29 @@ pub fn inspect_local_catalog(data_dir: &Path, current_exe: AppVersion) -> LocalC
 pub fn load_cache_meta(data_dir: &Path) -> Option<CacheMeta> {
     let raw = fs::read_to_string(data_dir.join(CATALOG_META_FILE)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn pending_req_applies(
+    req: &ExeUpdateRequirement,
+    checked_exe: Option<AppVersion>,
+    current_exe: AppVersion,
+) -> bool {
+    // A future catalog format with an unknown minimum version (0.0.0) only blocks the exact
+    // executable version that observed it; once upgraded, re-fetch unconditionally to re-parse.
+    if req.min_version.is_unbounded() {
+        checked_exe == Some(current_exe)
+    } else {
+        !req.is_satisfied_by(current_exe)
+    }
+}
+
+pub fn pending_exe_update(
+    data_dir: &Path,
+    current_exe: AppVersion,
+) -> Option<ExeUpdateRequirement> {
+    let meta = load_cache_meta(data_dir)?;
+    let req = meta.pending_exe_update?;
+    pending_req_applies(&req, meta.checked_exe_version, current_exe).then_some(req)
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
@@ -261,7 +269,7 @@ pub fn plan_check(
             if local.status == CatalogStatus::Missing
                 && let Some(m) = meta
                 && let Some(req) = &m.pending_exe_update
-                && !req.is_satisfied_by(current_exe)
+                && pending_req_applies(req, m.checked_exe_version, current_exe)
             {
                 if !force && is_cache_fresh(now, m.checked_at) {
                     return CheckPlan::SkipPendingExeUpdate(req.clone());
@@ -315,7 +323,7 @@ pub fn plan_check(
             };
 
             if let Some(req) = &m.pending_exe_update {
-                if !req.is_satisfied_by(current_exe) {
+                if pending_req_applies(req, m.checked_exe_version, current_exe) {
                     if !force && is_cache_fresh(now, m.checked_at) {
                         return CheckPlan::SkipPendingExeUpdate(req.clone());
                     }
@@ -357,340 +365,18 @@ pub fn plan_check(
     }
 }
 
-struct ParsedUrl {
-    https: bool,
-    host: String,
-    port: u16,
-    path_and_query: String,
-}
-
-fn parse_url(url: &str) -> Result<ParsedUrl, Error> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(with_detail(
-            error("error.network.update_failed"),
-            "unsupported URL scheme",
-        ));
-    };
-
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/".to_string()),
-    };
-
-    let default_port = if https { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && !p.is_empty() => {
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| with_detail(error("error.network.update_failed"), "invalid port"))?;
-            (h.to_string(), port)
-        }
-        _ => (authority.to_string(), default_port),
-    };
-
-    if host.is_empty() {
-        return Err(with_detail(
-            error("error.network.update_failed"),
-            "empty URL host",
-        ));
-    }
-
-    Ok(ParsedUrl {
-        https,
-        host,
-        port,
-        path_and_query,
-    })
-}
-
-struct WinHttpHandle(*mut c_void);
-
-impl WinHttpHandle {
-    fn new(raw: *mut c_void, op: &str) -> Result<Self, Error> {
-        if raw.is_null() {
-            let code = unsafe { GetLastError().0 };
-            return Err(with_detail(
-                error("error.network.update_failed"),
-                format!("{op}: {code}"),
-            ));
-        }
-        Ok(Self(raw))
-    }
-
-    fn raw(&self) -> *mut c_void {
-        self.0
-    }
-}
-
-impl Drop for WinHttpHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            let _ = unsafe { WinHttpCloseHandle(self.0) };
-        }
-    }
-}
-
-enum HttpResponse {
-    NotModified {
-        etag: Option<String>,
-        last_modified: Option<String>,
-    },
-    Ok {
-        body: Vec<u8>,
-        etag: Option<String>,
-        last_modified: Option<String>,
-    },
-    Cancelled,
-}
-
-fn add_request_header(req: &WinHttpHandle, header: &str) -> Result<(), Error> {
-    let utf16 = to_utf16(header);
-    unsafe {
-        WinHttpAddRequestHeaders(
-            req.raw(),
-            &utf16,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        )
-    }
-    .map_err(|err| {
-        with_detail(
-            error("error.network.update_failed"),
-            format!("WinHttpAddRequestHeaders: {}", err.code().0 as u32),
-        )
-    })
-}
-
-fn query_header_string(req: &WinHttpHandle, level: u32) -> Option<String> {
-    let mut byte_len: u32 = 0;
-    let mut index: u32 = 0;
-    let probe = unsafe {
-        WinHttpQueryHeaders(
-            req.raw(),
-            level,
-            PCWSTR::null(),
-            None,
-            &mut byte_len,
-            &mut index,
-        )
-    };
-    if probe.is_ok() || byte_len == 0 {
-        return None;
-    }
-    if unsafe { GetLastError().0 } != ERROR_INSUFFICIENT_BUFFER.0 {
-        return None;
-    }
-
-    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-    index = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            req.raw(),
-            level,
-            PCWSTR::null(),
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut byte_len,
-            &mut index,
-        )
-    }
-    .ok()?;
-
-    let char_len = (byte_len as usize / 2).min(buf.len());
-    let mut slice = &buf[..char_len];
-    while slice.last() == Some(&0) {
-        slice = &slice[..slice.len() - 1];
-    }
-    let text = String::from_utf16_lossy(slice).trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 fn http_get(
     url: &str,
     if_none_match: Option<&str>,
     if_modified_since: Option<&str>,
     cancel: &AtomicBool,
-) -> Result<HttpResponse, Error> {
-    if cancel.load(Ordering::Acquire) {
-        return Ok(HttpResponse::Cancelled);
-    }
-
-    let parsed = parse_url(url)?;
-    let ua = to_wide(&format!("CountingMomo/{}", AppVersion::current()));
-    let access_type = if parsed.host == "127.0.0.1" || parsed.host.eq_ignore_ascii_case("localhost")
-    {
-        WINHTTP_ACCESS_TYPE_NO_PROXY
-    } else {
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+) -> Result<http::HttpResponse, Error> {
+    let options = http::GetOptions {
+        if_none_match,
+        if_modified_since,
+        ..http::GetOptions::new(MAX_CATALOG_BYTES)
     };
-    let session = WinHttpHandle::new(
-        unsafe {
-            WinHttpOpen(
-                PCWSTR(ua.as_ptr()),
-                access_type,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            )
-        },
-        "WinHttpOpen",
-    )?;
-
-    let _ = unsafe { WinHttpSetTimeouts(session.raw(), 10_000, 10_000, 15_000, 30_000) };
-
-    let host_w = to_wide(&parsed.host);
-    let conn = WinHttpHandle::new(
-        unsafe { WinHttpConnect(session.raw(), PCWSTR(host_w.as_ptr()), parsed.port, 0) },
-        "WinHttpConnect",
-    )?;
-
-    let path_w = to_wide(&parsed.path_and_query);
-    let flags = if parsed.https {
-        WINHTTP_FLAG_SECURE
-    } else {
-        WINHTTP_OPEN_REQUEST_FLAGS(0)
-    };
-    let req = WinHttpHandle::new(
-        unsafe {
-            WinHttpOpenRequest(
-                conn.raw(),
-                w!("GET"),
-                PCWSTR(path_w.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                flags,
-            )
-        },
-        "WinHttpOpenRequest",
-    )?;
-
-    add_request_header(&req, "Accept-Encoding: identity")?;
-    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-        add_request_header(&req, &format!("If-None-Match: {etag}"))?;
-    }
-    if let Some(lm) = if_modified_since.map(str::trim).filter(|s| !s.is_empty()) {
-        add_request_header(&req, &format!("If-Modified-Since: {lm}"))?;
-    }
-
-    unsafe { WinHttpSendRequest(req.raw(), None, None, 0, 0, 0) }.map_err(|_| {
-        let code = unsafe { GetLastError().0 };
-        with_detail(
-            error("error.network.update_failed"),
-            format!("WinHttpSendRequest: {code}"),
-        )
-    })?;
-
-    unsafe { WinHttpReceiveResponse(req.raw(), std::ptr::null_mut()) }.map_err(|_| {
-        let code = unsafe { GetLastError().0 };
-        with_detail(
-            error("error.network.update_failed"),
-            format!("WinHttpReceiveResponse: {code}"),
-        )
-    })?;
-
-    let mut status: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    let mut idx: u32 = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            req.raw(),
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut c_void),
-            &mut status_len,
-            &mut idx,
-        )
-    }
-    .map_err(|_| {
-        let code = unsafe { GetLastError().0 };
-        with_detail(
-            error("error.network.update_failed"),
-            format!("WinHttpQueryHeaders(status): {code}"),
-        )
-    })?;
-
-    let etag = query_header_string(&req, WINHTTP_QUERY_ETAG);
-    let last_modified = query_header_string(&req, WINHTTP_QUERY_LAST_MODIFIED);
-
-    if status == 304 {
-        return Ok(HttpResponse::NotModified {
-            etag,
-            last_modified,
-        });
-    }
-    if status != 200 {
-        return Err(with_detail(
-            error("error.network.update_failed"),
-            format!("HTTP {status}"),
-        ));
-    }
-
-    let content_length =
-        query_header_string(&req, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|s| s.parse::<u64>().ok());
-    if let Some(cl) = content_length
-        && cl > MAX_CATALOG_BYTES as u64
-    {
-        return Err(with_detail(
-            error("error.network.update_failed"),
-            format!("response too large: {cl} bytes"),
-        ));
-    }
-
-    let mut body = Vec::with_capacity(
-        content_length
-            .map(|cl| (cl as usize).min(8 * 1024 * 1024))
-            .unwrap_or(0),
-    );
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(HttpResponse::Cancelled);
-        }
-        let mut bytes_read: u32 = 0;
-        unsafe {
-            WinHttpReadData(
-                req.raw(),
-                chunk.as_mut_ptr() as *mut c_void,
-                chunk.len() as u32,
-                &mut bytes_read,
-            )
-        }
-        .map_err(|_| {
-            let code = unsafe { GetLastError().0 };
-            with_detail(
-                error("error.network.update_failed"),
-                format!("WinHttpReadData: {code}"),
-            )
-        })?;
-        if bytes_read == 0 {
-            break;
-        }
-        if body.len() + bytes_read as usize > MAX_CATALOG_BYTES {
-            return Err(with_detail(
-                error("error.network.update_failed"),
-                "response exceeded size limit",
-            ));
-        }
-        body.extend_from_slice(&chunk[..bytes_read as usize]);
-    }
-
-    if let Some(cl) = content_length
-        && body.len() as u64 != cl
-    {
-        return Err(with_detail(
-            error("error.network.update_failed"),
-            format!("incomplete download: {} / {} bytes", body.len(), cl),
-        ));
-    }
-
-    Ok(HttpResponse::Ok {
-        body,
-        etag,
-        last_modified,
-    })
+    http::get(url, &options, cancel, None)
 }
 
 pub fn run_check_sync(
@@ -742,8 +428,8 @@ fn run_check_locked(
             }
 
             match response {
-                HttpResponse::Cancelled => CheckOutcome::Fresh,
-                HttpResponse::NotModified {
+                http::HttpResponse::Cancelled => CheckOutcome::Fresh,
+                http::HttpResponse::NotModified {
                     etag,
                     last_modified,
                 } => {
@@ -755,6 +441,7 @@ fn run_check_locked(
                         local_file_size: prev.local_file_size,
                         local_generated_at: prev.local_generated_at,
                         pending_exe_update: not_modified_exe_update.clone(),
+                        checked_exe_version: Some(current_exe),
                     };
                     let _ = save_cache_meta(data_dir, &next_meta);
 
@@ -768,7 +455,7 @@ fn run_check_locked(
                         CheckOutcome::UpToDate { game_version }
                     }
                 }
-                HttpResponse::Ok {
+                http::HttpResponse::Ok {
                     body,
                     etag,
                     last_modified,
@@ -793,6 +480,7 @@ fn run_check_locked(
                             local_file_size: body.len() as u64,
                             local_generated_at: new_meta.generated_at,
                             pending_exe_update: None,
+                            checked_exe_version: Some(current_exe),
                         };
                         let _ = save_cache_meta(data_dir, &cache);
                         if unchanged_ready {
@@ -815,6 +503,7 @@ fn run_check_locked(
                             local_file_size: local_size,
                             local_generated_at: local_gen,
                             pending_exe_update: Some(req.clone()),
+                            checked_exe_version: Some(current_exe),
                         };
                         let _ = save_cache_meta(data_dir, &cache);
                         CheckOutcome::ExeTooOld(req)
@@ -886,29 +575,14 @@ fn start_check(state: &AppState, force: bool) {
             }
         }
         CheckPlan::SkipPendingExeUpdate(req) => {
-            let main_hwnd = state.main_window.borrow().hwnd;
-            let should_post = {
+            {
                 let mut updater = state.catalog_update.borrow_mut();
                 updater.pending_exe_update = Some(req.clone());
-                updater.feedback = Feedback::ExeTooOld(req.clone());
-                if !updater.prompted_exe_update {
-                    updater
-                        .channel
-                        .notify_hwnd
-                        .store(main_hwnd.0 as isize, Ordering::Release);
-                    *updater.channel.pending.lock().unwrap() = Some(CompletedCheck {
-                        manual: false,
-                        outcome: CheckOutcome::ExeTooOld(req),
-                    });
-                    true
-                } else {
-                    false
-                }
-            };
+                updater.feedback = Feedback::ExeTooOld(req);
+            }
             main_window::refresh(state);
-            if should_post {
-                let channel = state.catalog_update.borrow().channel.clone();
-                post_update_message(&channel);
+            if state.app_update.borrow().available.is_none() {
+                app_update::start_auto(state);
             }
         }
         CheckPlan::Fetch { .. } => {
@@ -991,6 +665,9 @@ fn ensure_catalog_for_scan_with(
 
     let catalog_path = data_dir.join("catalog.bin");
     // Re-check after acquiring the permit in case a startup download just finished.
+    if let Some(req) = pending_exe_update(data_dir, current_exe) {
+        return Err(catalog::exe_too_old_error(&req, current_exe));
+    }
     if let Ok(loaded) = catalog::load_from_path(&catalog_path) {
         return Ok(loaded);
     }
@@ -1022,112 +699,20 @@ pub fn sync_pending_from_disk(state: &AppState) {
     let local_status = catalog::inspect_metadata();
     let pending = match &local_status {
         CatalogStatus::ExeTooOld(req) => Some(req.clone()),
-        _ => load_cache_meta(&data_dir)
-            .and_then(|m| m.pending_exe_update)
-            .filter(|req| !req.is_satisfied_by(current_exe)),
+        _ => pending_exe_update(&data_dir, current_exe),
     };
 
-    let mut prompt_req: Option<ExeUpdateRequirement> = None;
+    let has_pending = pending.is_some();
     {
         let mut updater = state.catalog_update.borrow_mut();
         updater.pending_exe_update = pending.clone();
         if let Some(req) = pending {
-            updater.feedback = Feedback::ExeTooOld(req.clone());
-            if !state.main_window.borrow().closing
-                && !scan::running(state)
-                && !updater.prompted_exe_update
-            {
-                updater.prompted_exe_update = true;
-                prompt_req = Some(req);
-            }
+            updater.feedback = Feedback::ExeTooOld(req);
         }
     }
     main_window::refresh(state);
-    if let Some(req) = prompt_req {
-        prompt_exe_update(state, &req);
-    }
-}
-
-pub fn open_releases(state: &AppState) {
-    let hwnd = state.main_window.borrow().hwnd;
-    let url = to_wide(RELEASES_URL);
-    let result = unsafe {
-        ShellExecuteW(
-            Some(hwnd),
-            w!("open"),
-            PCWSTR(url.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (result.0 as isize) <= 32 {
-        main_window::notify(state, error("error.open_failed"));
-    }
-}
-
-pub fn prompt_exe_update(state: &AppState, req: &ExeUpdateRequirement) {
-    let current = AppVersion::current();
-    let app_name = to_wide(&i18n::tr(state, "app.name"));
-    let instruction = to_wide(&i18n::tr(state, "catalog.update_prompt_title"));
-    let body_text = if req.min_version.is_unbounded() {
-        i18n::tr_with(
-            state,
-            "catalog.update_prompt_body_generic",
-            vec![arg(current)],
-        )
-    } else if req.game_version.is_empty() {
-        i18n::tr_with(
-            state,
-            "catalog.update_prompt_body_no_game",
-            vec![arg(req.min_version), arg(current)],
-        )
-    } else {
-        i18n::tr_with(
-            state,
-            "catalog.update_prompt_body",
-            vec![arg(&req.game_version), arg(req.min_version), arg(current)],
-        )
-    };
-    let content = to_wide(&body_text);
-    let download_label = to_wide(&i18n::tr(state, "action.open_releases"));
-    let later_label = to_wide(&i18n::tr(state, "action.later"));
-
-    const ID_DOWNLOAD: i32 = 1001;
-    const ID_LATER: i32 = 1002;
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_DOWNLOAD,
-            pszButtonText: PCWSTR(download_label.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_LATER,
-            pszButtonText: PCWSTR(later_label.as_ptr()),
-        },
-    ];
-
-    let hwnd = state.main_window.borrow().hwnd;
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: hwnd,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: PCWSTR(app_name.as_ptr()),
-        Anonymous1: TASKDIALOGCONFIG_0 {
-            pszMainIcon: TD_WARNING_ICON,
-        },
-        pszMainInstruction: PCWSTR(instruction.as_ptr()),
-        pszContent: PCWSTR(content.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: ID_DOWNLOAD,
-        ..Default::default()
-    };
-
-    let mut pressed = 0i32;
-    if unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None) }.is_ok()
-        && pressed == ID_DOWNLOAD
-    {
-        open_releases(state);
+    if has_pending && state.app_update.borrow().available.is_none() {
+        app_update::start_auto(state);
     }
 }
 
@@ -1155,7 +740,7 @@ pub fn consume(state: &AppState) {
     let local_status = catalog::inspect_metadata();
     state.main_window.borrow_mut().catalog_status = local_status.clone();
 
-    let mut prompt_req: Option<ExeUpdateRequirement> = None;
+    let mut check_app_update = false;
     let mut main_notice: Option<Error> = None;
 
     {
@@ -1187,15 +772,8 @@ pub fn consume(state: &AppState) {
             }
             CheckOutcome::ExeTooOld(req) => {
                 updater.pending_exe_update = Some(req.clone());
-                updater.feedback = Feedback::ExeTooOld(req.clone());
-                let closing = state.main_window.borrow().closing;
-                if !closing
-                    && !scan::running(state)
-                    && (completed.manual || !updater.prompted_exe_update)
-                {
-                    updater.prompted_exe_update = true;
-                    prompt_req = Some(req);
-                }
+                updater.feedback = Feedback::ExeTooOld(req);
+                check_app_update = true;
             }
             CheckOutcome::CatalogTooOld { max_version, .. } => {
                 updater.pending_exe_update = None;
@@ -1203,14 +781,9 @@ pub fn consume(state: &AppState) {
             }
             CheckOutcome::Failed(err) => {
                 if let CatalogStatus::ExeTooOld(req) = &local_status {
-                    let closing = state.main_window.borrow().closing;
-                    if !closing
-                        && !scan::running(state)
-                        && (completed.manual || !updater.prompted_exe_update)
-                    {
-                        updater.prompted_exe_update = true;
-                        prompt_req = Some(req.clone());
-                    }
+                    updater.pending_exe_update = Some(req.clone());
+                    updater.feedback = Feedback::ExeTooOld(req.clone());
+                    check_app_update = true;
                 } else if completed.manual || !matches!(local_status, CatalogStatus::Ready(_)) {
                     updater.feedback = Feedback::Failed(err);
                 }
@@ -1224,8 +797,8 @@ pub fn consume(state: &AppState) {
         main_window::refresh(state);
     }
 
-    if let Some(req) = prompt_req {
-        prompt_exe_update(state, &req);
+    if check_app_update && state.app_update.borrow().available.is_none() {
+        app_update::start_auto(state);
     }
 }
 
@@ -1276,6 +849,7 @@ mod tests {
             local_file_size: 4096,
             local_generated_at: 1000,
             pending_exe_update: None,
+            checked_exe_version: Some(cur),
         };
 
         // Within 1 day -> auto check skips network.
@@ -1385,6 +959,37 @@ mod tests {
                 AppVersion::new(0, 4, 0),
                 &ready,
                 Some(&pending_meta)
+            ),
+            CheckPlan::Fetch {
+                if_none_match: None,
+                if_modified_since: None,
+                not_modified_exe_update: None,
+            }
+        );
+
+        // Unknown minimum version (0.0.0) only blocks the exe version that observed it;
+        // upgrading invalidates the cached judgment and triggers an unconditional re-fetch.
+        let unbounded_req = ExeUpdateRequirement {
+            min_version: AppVersion::ZERO,
+            game_version: String::new(),
+        };
+        let unbounded_meta = CacheMeta {
+            etag: Some("\"v3\"".to_string()),
+            pending_exe_update: Some(unbounded_req.clone()),
+            checked_exe_version: Some(cur),
+            ..meta.clone()
+        };
+        assert_eq!(
+            plan_check(10_050, false, cur, &ready, Some(&unbounded_meta)),
+            CheckPlan::SkipPendingExeUpdate(unbounded_req)
+        );
+        assert_eq!(
+            plan_check(
+                10_050,
+                false,
+                AppVersion::new(0, 4, 0),
+                &ready,
+                Some(&unbounded_meta)
             ),
             CheckPlan::Fetch {
                 if_none_match: None,

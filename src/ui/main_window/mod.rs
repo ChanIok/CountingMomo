@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Shell::{
-    ITaskbarList3, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPFLAG, TaskbarList,
+    ITaskbarList3, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPFLAG, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CREATESTRUCTW, CW_USEDEFAULT, ChangeWindowMessageFilterEx,
@@ -46,7 +46,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::core::i18n::{self, Language};
 use crate::core::{AppState, Error, arg, error, with_detail};
-use crate::features::{catalog_update, result, scan, settings, window};
+use crate::features::{app_update, catalog_update, result, scan, settings, window};
 use crate::ui::backdrop;
 use crate::ui::button::{self, Action};
 use crate::ui::composition;
@@ -60,6 +60,7 @@ pub const SCAN_UPDATE: u32 = WM_APP + 1;
 pub const THEME_UPDATE: u32 = WM_APP + 2;
 pub const ACTIVATE_INSTANCE: u32 = WM_APP + 3;
 pub const CATALOG_UPDATE: u32 = WM_APP + 4;
+pub const APP_UPDATE: u32 = WM_APP + 5;
 
 const FIXED_WINDOW_STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -108,6 +109,12 @@ pub struct View {
     pub catalog_status_note: String,
     pub catalog_action_label: String,
     pub exe_update_required: Option<scan::catalog::ExeUpdateRequirement>,
+    pub app_update_available: Option<scan::catalog::AppVersion>,
+    pub app_update_checking: bool,
+    pub app_updating: bool,
+    pub app_update_percent: u8,
+    pub app_update_note: String,
+    pub app_update_note_warn: bool,
 }
 
 pub struct State {
@@ -120,6 +127,7 @@ pub struct State {
     pub taskbar_message: u32,
     pub taskbar: Option<ITaskbarList3>,
     pub taskbar_progress: TBPFLAG,
+    pub taskbar_progress_value: Option<u8>,
     pub dpi: u32,
     pub width: u32,
     pub height: u32,
@@ -153,6 +161,7 @@ impl Default for State {
             taskbar_message: 0,
             taskbar: None,
             taskbar_progress: TBPF_NOPROGRESS,
+            taskbar_progress_value: None,
             dpi: 96,
             width: 0,
             height: 0,
@@ -299,6 +308,7 @@ fn build_view(state: &AppState) -> View {
     let mw = state.main_window.borrow();
     let scan = state.scan.borrow();
     let settings = state.settings.borrow();
+    let app_updater = state.app_update.borrow();
     let updater = state.catalog_update.borrow();
     let res = state.result.borrow();
     let game_running = state
@@ -362,6 +372,26 @@ fn build_view(state: &AppState) -> View {
         }
     };
 
+    let (app_update_note, app_update_note_warn) =
+        if !matches!(app_updater.activity, app_update::Activity::Idle) {
+            (String::new(), false)
+        } else {
+            match app_updater.feedback {
+                app_update::Feedback::None => (String::new(), false),
+                app_update::Feedback::UpToDate => (i18n::tr(state, "app_update.up_to_date"), false),
+                app_update::Feedback::Available(latest) => (
+                    i18n::tr_with(state, "app_update.available", vec![arg(latest)]),
+                    false,
+                ),
+                app_update::Feedback::CheckFailed => {
+                    (i18n::tr(state, "app_update.check_failed"), true)
+                }
+                app_update::Feedback::InstallFailed => {
+                    (i18n::tr(state, "app_update.install_failed"), true)
+                }
+            }
+        };
+
     let mut view = View {
         page: mw.page,
         mode: scan.mode,
@@ -421,6 +451,15 @@ fn build_view(state: &AppState) -> View {
         catalog_status_note,
         catalog_action_label,
         exe_update_required,
+        app_update_available: app_updater.available,
+        app_update_checking: matches!(app_updater.activity, app_update::Activity::Checking { .. }),
+        app_updating: matches!(app_updater.activity, app_update::Activity::Updating { .. }),
+        app_update_percent: match app_updater.activity {
+            app_update::Activity::Updating { percent } => percent,
+            _ => 0,
+        },
+        app_update_note,
+        app_update_note_warn,
     };
 
     if matches!(scan.phase, scan::Phase::Running | scan::Phase::Stopping)
@@ -554,16 +593,14 @@ fn command(state: &AppState, id: Action) {
         Action::DebugDiagnostics => {
             settings::toggle_debug_diagnostics(state);
         }
-        Action::RefreshCatalog if !scan::running(state) => {
+        Action::RefreshCatalog if !scan::running(state) && !app_update::is_updating(state) => {
             catalog_update::start_force(state);
         }
-        Action::OpenReleases => {
-            let req = state.main_window.borrow().view.exe_update_required.clone();
-            if let Some(req) = req {
-                catalog_update::prompt_exe_update(state, &req);
-            } else {
-                catalog_update::open_releases(state);
-            }
+        Action::InstallAppUpdate if !scan::running(state) => {
+            app_update::start_install(state);
+        }
+        Action::CheckAppUpdate if !scan::running(state) => {
+            app_update::start_manual_check(state);
         }
         _ => {}
     }
@@ -586,6 +623,18 @@ fn paint_with_recovery(state: &AppState) -> Result<(), Error> {
             } else {
                 Err(err)
             }
+        }
+    }
+}
+
+fn desired_taskbar_progress(state: &AppState) -> (TBPFLAG, Option<u8>) {
+    if scan::running(state) {
+        (TBPF_INDETERMINATE, None)
+    } else {
+        match state.app_update.borrow().activity {
+            app_update::Activity::Updating { percent: 0 } => (TBPF_INDETERMINATE, None),
+            app_update::Activity::Updating { percent } => (TBPF_NORMAL, Some(percent)),
+            _ => (TBPF_NOPROGRESS, None),
         }
     }
 }
@@ -632,19 +681,20 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
         if taskbar_msg != 0 && message == taskbar_msg {
             let taskbar: Option<ITaskbarList3> =
                 unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }.ok();
-            let active = scan::running(state);
+            let (progress, value) = desired_taskbar_progress(state);
             if let Some(tb) = taskbar
                 && unsafe { tb.HrInit() }.is_ok()
             {
-                let progress = if active {
-                    let _ = unsafe { tb.SetProgressState(hwnd, TBPF_INDETERMINATE) };
-                    TBPF_INDETERMINATE
-                } else {
-                    TBPF_NOPROGRESS
-                };
+                if progress != TBPF_NOPROGRESS {
+                    let _ = unsafe { tb.SetProgressState(hwnd, progress) };
+                    if let Some(pct) = value {
+                        let _ = unsafe { tb.SetProgressValue(hwnd, pct as u64, 100) };
+                    }
+                }
                 let mut mw = state.main_window.borrow_mut();
                 mw.taskbar = Some(tb);
                 mw.taskbar_progress = progress;
+                mw.taskbar_progress_value = value;
                 return LRESULT(0);
             }
             state.main_window.borrow_mut().taskbar = None;
@@ -1040,6 +1090,10 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             catalog_update::consume(state);
             LRESULT(0)
         }
+        APP_UPDATE => {
+            app_update::consume(state);
+            LRESULT(0)
+        }
         WM_TIMER => {
             expire_feedback(state);
             let active_or_joining = scan::running(state) || state.scan.borrow().worker.is_some();
@@ -1223,15 +1277,10 @@ pub fn refresh(state: &AppState) {
         return;
     }
 
-    let active = scan::running(state);
-    let taskbar_progress = if active {
-        TBPF_INDETERMINATE
-    } else {
-        TBPF_NOPROGRESS
-    };
+    let (taskbar_progress, taskbar_value) = desired_taskbar_progress(state);
     let taskbar_update = {
         let mw = state.main_window.borrow();
-        if taskbar_progress != mw.taskbar_progress {
+        if taskbar_progress != mw.taskbar_progress || taskbar_value != mw.taskbar_progress_value {
             mw.taskbar.clone()
         } else {
             None
@@ -1239,7 +1288,12 @@ pub fn refresh(state: &AppState) {
     };
     if let Some(tb) = taskbar_update {
         let _ = unsafe { tb.SetProgressState(hwnd, taskbar_progress) };
-        state.main_window.borrow_mut().taskbar_progress = taskbar_progress;
+        if let Some(pct) = taskbar_value {
+            let _ = unsafe { tb.SetProgressValue(hwnd, pct as u64, 100) };
+        }
+        let mut mw = state.main_window.borrow_mut();
+        mw.taskbar_progress = taskbar_progress;
+        mw.taskbar_progress_value = taskbar_value;
     }
 
     if unsafe { IsIconic(hwnd) }.as_bool() {
@@ -1263,9 +1317,9 @@ pub fn refresh(state: &AppState) {
                     && mw.view.notice.is_empty() != next.notice.is_empty())
                 || mw.view.summary_count != next.summary_count
                 || mw.view.language_label != next.language_label
-                || mw.view.exe_update_required.is_some() != next.exe_update_required.is_some()
-                || mw.view.catalog_checking != next.catalog_checking
-                || mw.view.catalog_status != next.catalog_status;
+                || mw.view.app_update_available.is_some() != next.app_update_available.is_some()
+                || mw.view.app_updating != next.app_updating
+                || mw.view.app_update_checking != next.app_update_checking;
             mw.view = next;
             mw.redraw = true;
         }
@@ -1711,23 +1765,24 @@ mod tests {
         assert_eq!(state.main_window.borrow().view.total, 4214);
         assert_eq!(state.main_window.borrow().view.owned, 500);
 
-        // Verify Ready hides the titlebar Update button and ExeTooOld shows it cleanly.
+        // Verify the titlebar Update button is driven exclusively by app_update availability.
         state.main_window.borrow_mut().catalog_status =
             scan::catalog::CatalogStatus::Ready(scan::catalog::CatalogMetadata {
                 game_version: "3.0.1".to_string(),
                 generated_at: 1_796_701_500,
                 ..Default::default()
             });
-        refresh(&state);
-        assert_eq!(state.main_window.borrow().layout.title_update.right, 0.0);
-        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
-        assert!(!state.main_window.borrow().graphics_failed);
-
         state.catalog_update.borrow_mut().pending_exe_update =
             Some(scan::catalog::ExeUpdateRequirement {
                 min_version: scan::catalog::AppVersion::new(0, 4, 0),
                 game_version: "3.1.0".to_string(),
             });
+        refresh(&state);
+        assert_eq!(state.main_window.borrow().layout.title_update.right, 0.0);
+        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!state.main_window.borrow().graphics_failed);
+
+        state.app_update.borrow_mut().available = Some(scan::catalog::AppVersion::new(0, 4, 0));
         refresh(&state);
         assert!(
             state.main_window.borrow().layout.title_update.right

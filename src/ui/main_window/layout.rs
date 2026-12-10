@@ -2,7 +2,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::core::AppState;
 use crate::core::i18n::{self, Language};
-use crate::features::scan::{Phase, catalog::CatalogStatus};
+use crate::features::scan::Phase;
 use crate::ui::button::{self, Style};
 use crate::ui::drawing::{self, rect_f};
 use crate::ui::main_window::Page;
@@ -61,6 +61,8 @@ pub struct Layout {
 
     pub back: D2D_RECT_F,
     pub subpage_meta: D2D_RECT_F,
+    pub settings_version_note: D2D_RECT_F,
+    pub settings_version_btn: D2D_RECT_F,
 
     pub settings_rows: [D2D_RECT_F; 5],
     pub theme_buttons: [D2D_RECT_F; 3],
@@ -98,18 +100,31 @@ impl Layout {
     }
 }
 
+pub(super) fn title_update_label(state: &AppState, view: &crate::ui::main_window::View) -> String {
+    if view.app_updating {
+        format!("{}%", view.app_update_percent)
+    } else {
+        i18n::tr(state, "action.update")
+    }
+}
+
+pub(super) fn settings_version_label(
+    state: &AppState,
+    view: &crate::ui::main_window::View,
+) -> String {
+    if view.app_update_checking {
+        i18n::tr(state, "app_update.checking")
+    } else {
+        format!("v{}", env!("COUNTING_MOMO_VERSION"))
+    }
+}
+
 fn show_title_update(view: &crate::ui::main_window::View) -> bool {
-    view.exe_update_required.is_some()
-        || (!view.catalog_checking
-            && matches!(
-                view.catalog_status,
-                CatalogStatus::Missing
-                    | CatalogStatus::Invalid
-                    | CatalogStatus::CatalogTooOld { .. }
-            ))
+    view.app_update_available.is_some() || view.app_updating
 }
 
 fn measure_titlebar(
+    state: &AppState,
     layout: &mut Layout,
     view: &crate::ui::main_window::View,
     width: f32,
@@ -132,7 +147,9 @@ fn measure_titlebar(
     let mut left_edge = set_l;
 
     if show_title_update(view) {
-        let upd_w = if chinese { 48.0 } else { 58.0 };
+        let min_w: f32 = if chinese { 48.0 } else { 58.0 };
+        let pct_w = button::text_button_width(state, "100%", Style::TitleUpdate).ceil();
+        let upd_w = min_w.max(pct_w);
         let upd_r = left_edge - 8.0;
         let upd_l = upd_r - upd_w;
         layout.title_update = rect_f(upd_l, 8.0, upd_r, 32.0);
@@ -341,10 +358,32 @@ fn measure_details(layout: &mut Layout, view: &crate::ui::main_window::View) {
     layout.notice = rect_f(vp_l, bottom - 44.0, vp_r, bottom - 12.0);
 }
 
-fn measure_settings(layout: &mut Layout, view: &crate::ui::main_window::View, chinese: bool) {
+fn measure_settings(
+    state: &AppState,
+    layout: &mut Layout,
+    view: &crate::ui::main_window::View,
+    chinese: bool,
+) {
     let island_l = layout.full_island.left;
     let island_r = layout.full_island.right;
     let bottom = layout.full_island.bottom;
+
+    let version_label = settings_version_label(state, view);
+    let version_w = button::text_button_width(state, &version_label, Style::Ghost)
+        .ceil()
+        .max(52.0);
+    layout.settings_version_btn = rect_f(
+        layout.subpage_meta.right - version_w,
+        layout.subpage_meta.top,
+        layout.subpage_meta.right,
+        layout.subpage_meta.bottom,
+    );
+    layout.settings_version_note = rect_f(
+        layout.back.right + 12.0,
+        layout.subpage_meta.top,
+        layout.settings_version_btn.left - 10.0,
+        layout.subpage_meta.bottom,
+    );
 
     let row_l = island_l + CONTENT_INSET;
     let row_r = island_r - CONTENT_INSET;
@@ -438,14 +477,14 @@ fn measure(
     let mut layout = Layout::default();
     let chinese = i18n::current(state) == Language::ZhCn;
 
-    measure_titlebar(&mut layout, view, width, chinese);
+    measure_titlebar(state, &mut layout, view, width, chinese);
     if matches!(view.page, Page::Details | Page::Settings) {
         measure_subpage(&mut layout, width, height);
     }
     match view.page {
         Page::Main => measure_main(state, &mut layout, view, width, height, chinese),
         Page::Details => measure_details(&mut layout, view),
-        Page::Settings => measure_settings(&mut layout, view, chinese),
+        Page::Settings => measure_settings(state, &mut layout, view, chinese),
     }
 
     layout

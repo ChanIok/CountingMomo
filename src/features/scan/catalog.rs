@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
-use crate::core::{Error, error, with_detail};
+use crate::core::{Error, arg, error, error_with, with_detail};
 use crate::utils::file;
 use crate::utils::string::path_utf8;
 use crate::vision::BgrImage;
@@ -429,15 +429,23 @@ enum HeaderError {
 }
 
 pub fn exe_too_old_error(req: &ExeUpdateRequirement, current_exe: AppVersion) -> Error {
-    let detail = if req.min_version.is_unbounded() {
-        format!("exe_too_old: current={current_exe}")
-    } else {
-        format!(
-            "exe_too_old: required={} current={current_exe}",
-            req.min_version
+    if req.min_version.is_unbounded() {
+        with_detail(
+            error("error.catalog.exe_too_old"),
+            format!("exe_too_old: current={current_exe}"),
         )
-    };
-    with_detail(error("error.catalog.exe_too_old"), detail)
+    } else {
+        with_detail(
+            error_with(
+                "error.catalog.exe_too_old_version",
+                vec![arg(req.min_version)],
+            ),
+            format!(
+                "exe_too_old: required={} current={current_exe}",
+                req.min_version
+            ),
+        )
+    }
 }
 
 pub fn catalog_too_old_error(max_version: AppVersion, current_exe: AppVersion) -> Error {

@@ -516,7 +516,9 @@ fn stage_text(state: &AppState, stage: Stage) -> String {
 
 fn failure_reason(state: &AppState, err: &Error) -> String {
     let short_key = match err.message.key.as_str() {
-        "error.catalog.exe_too_old" => "scan.overlay_error.exe_too_old",
+        "error.catalog.exe_too_old" | "error.catalog.exe_too_old_version" => {
+            "scan.overlay_error.exe_too_old"
+        }
         "error.catalog.unavailable" => "scan.overlay_error.catalog_unavailable",
         "error.game.not_running" => "scan.overlay_error.game_not_running",
         "error.network.update_failed" => "scan.overlay_error.network_update_failed",
