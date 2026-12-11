@@ -40,13 +40,13 @@ Build Policy: Do not run builds, tests, or launch the game/app automatically. Le
 Common commands:
 ```powershell
 # Debug build
-pnpm run build
+cargo build
 
 # Release build
-pnpm run build --release
+cargo build --release
 
 # Package release zip (dist/CountingMomo-<version>-x64.zip)
-pnpm run package
+./scripts/package.ps1
 
 # Run unit tests
 cargo test
@@ -57,7 +57,7 @@ cargo fmt
 
 `build.rs` automatically validates and compiles `src/locales/*.json` into `$OUT_DIR/texts.rs`, validates the version in `resources/app.manifest`, compiles/embeds `resources/app.rc` (manifest, icon, and version info), and configures Hybrid CRT linkage on MSVC (statically linked VC runtime + dynamically linked OS Universal CRT, paired with `.cargo/config.toml`).
 
-Pre-commit hooks are managed by husky and run `rustfmt --edition 2024` on staged `.rs` files.
+CI verifies Rust formatting with `cargo fmt --check`.
 
 ## Architecture
 
