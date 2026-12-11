@@ -22,9 +22,6 @@ __pycache__/
 /resources/fonts/*.otf
 /resources/fonts/*.ttc
 
-# 提交前钩子依赖；pnpm 安装后由 prepare 脚本注册 husky
-/node_modules/
-
 # 本机 IDE 状态及 Windows 缓存
 /.vs/
 *.suo

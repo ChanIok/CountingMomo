@@ -65,8 +65,8 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game **Co
 For architecture and development guidelines, see [AGENTS.md](AGENTS.md).
 
 ```powershell
-pnpm run build --release     # Build Release
-pnpm run package             # Package portable zip
+cargo build --release        # Build Release
+./scripts/package.ps1        # Package portable zip
 cargo test                   # Run unit tests
 ```
 

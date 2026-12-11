@@ -65,8 +65,8 @@
 开发规范与架构说明见 [AGENTS.md](AGENTS.md)。
 
 ```powershell
-pnpm run build --release     # 构建 Release
-pnpm run package             # 打包便携 zip
+cargo build --release        # 构建 Release
+./scripts/package.ps1        # 打包便携 zip
 cargo test                   # 运行单元测试
 ```
 
