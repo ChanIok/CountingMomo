@@ -24,6 +24,7 @@ BEGIN
       VALUE "FileDescription", "Infinity Nikki collection scanner\0"
       VALUE "FileVersion", COUNTING_MOMO_VERSION "\0"
       VALUE "InternalName", "CountingMomo\0"
+      VALUE "LegalCopyright", "Copyright (c) 2026 infinitymomo.com\0"
       VALUE "OriginalFilename", "CountingMomo.exe\0"
       VALUE "ProductName", "CountingMomo\0"
       VALUE "ProductVersion", COUNTING_MOMO_VERSION "\0"

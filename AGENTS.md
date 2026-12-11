@@ -24,7 +24,7 @@ Technology Stack: Pure Rust (edition 2024) native Win32 desktop application with
 ## Domain Invariants
 
 - **Compendium Slots**: Slot positions are fixed per version. Unowned items appear as question mark cards (recorded as `0`) and preserve their slot positions.
-- **Catalog Matching**: Sketches and Glow Up load icon/template metadata from `data/catalog.bin` (`N5CM` v2 with inclusive exe version compatibility range; downloaded from `https://nuan5.pro/assets/data/counting-momo-catalog.bin` during CI packaging and hot-updated at runtime via conditional HTTP GET with 24-hour local cache in `data/catalog.meta.json`), and resolve cards 1-to-1 per category using global maximum-weight bipartite matching (Hungarian algorithm) with multi-frame verification on anomalies.
+- **Catalog Matching**: Sketches and Glow Up load icon/template metadata from `data/catalog.bin` (`N5CM` v2 with inclusive exe version compatibility range; auto-downloaded and hot-updated at runtime from `https://nuan5.pro/assets/data/counting-momo-catalog.bin` via conditional HTTP GET with 24-hour local cache in `data/catalog.meta.json`), and resolve cards 1-to-1 per category using global maximum-weight bipartite matching (Hungarian algorithm) with multi-frame verification on anomalies.
 - **Output Formats**:
   - Compendium: `{"type":"compendium","version":1,"categories":{"<key>":[0,1,...]}}` ordered row-by-row, left-to-right.
   - Sketches: `{"type":"sketches","version":1,"sketches":[...]}`.
@@ -39,7 +39,7 @@ Build Policy: Do not run builds, tests, or launch the game/app automatically. Le
 
 Common commands:
 ```powershell
-# Debug build (syncs data/catalog.bin next to the binary when present)
+# Debug build
 pnpm run build
 
 # Release build
@@ -96,7 +96,7 @@ The application runs as a single native Win32 process with clear thread responsi
 
 ### Key Patterns & Invariants
 - **GPU Stability Verification**: After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over the configured comparison rectangle (with optional channel-tolerance thresholds for dynamic backgrounds). A frame is declared stable after remaining unchanged for `0.25s`, and only the stable frame is staged and read back to CPU. All three scan modes run at 960x3840 (1:4) borderless vertical; when an interactive target lies outside the primary monitor work area (or is obscured), `features::window` pans the game window on demand to bring it into view and leaves it there until another interaction requires panning.
-- **Embedded Static Templates**: Category icons (`resources/categories/*.png`) and `resources/scan/hidden_question.png` are compiled into the executable via `include_bytes!` and decoded through WIC in memory; only `data/catalog.bin` ships externally so game updates can hot-swap it without rebuilding.
+- **Embedded Static Templates**: Category icons (`resources/categories/*.png`) and `resources/scan/hidden_question.png` are compiled into the executable via `include_bytes!` and decoded through WIC in memory; only `data/catalog.bin` is fetched externally at runtime so game updates can hot-swap it without rebuilding.
 - **Win32 Reentrancy Safety**: UI state subsystems use separate `RefCell`s inside `AppState`. Window procedures and helpers drop borrows before invoking reentrant Win32 calls (`CreateWindowExW`, `DestroyWindow`, `ShowWindow`, `SetWindowPos`, `SetCapture`/`ReleaseCapture`, `MessageBoxW`, `GetSaveFileNameW`).
 - **Portable Data Storage**: Runtime data resides strictly in `data/` adjacent to the executable (`data/catalog.bin`, `data/catalog.meta.json`, `data/settings.json`, `data/diagnostics/`). AppData is not used.
 

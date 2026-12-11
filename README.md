@@ -23,7 +23,7 @@
 2. 打开程序，选择对应模式并点击 **开始扫描**（默认按 **F10** 停止）。
 3. 扫描完成后，点击 **复制结果** 或 **另存 JSON**（可直接粘贴或导入到 [NUAN5.PRO](https://nuan5.pro/data)）。
 
-> 设计图与服装焕新模式依赖识别索引文件 `data/catalog.bin`（发行版已内置，本地构建或更新索引可从 [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) 下载并放入 `data/catalog.bin`）。
+> 设计图与服装焕新模式依赖识别索引文件 `data/catalog.bin`，程序会在启动或开始扫描时自动从 [NUAN5.PRO](https://nuan5.pro/assets/data/counting-momo-catalog.bin) 下载并热更新（也可在设置中手动检查更新）。
 
 ## 结果说明
 
@@ -65,7 +65,7 @@
 开发规范与架构说明见 [AGENTS.md](AGENTS.md)。
 
 ```powershell
-pnpm run build --release     # 构建 Release 并同步资源
+pnpm run build --release     # 构建 Release
 pnpm run package             # 打包便携 zip
 cargo test                   # 运行单元测试
 ```

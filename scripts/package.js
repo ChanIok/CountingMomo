@@ -58,9 +58,9 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
     );
   }
 
-  const catalogPath = path.join(root, "data/catalog.bin");
-  if (!fs.existsSync(catalogPath)) {
-    throw new Error("Scan catalog not found: data/catalog.bin.");
+  const licensePath = path.join(root, "LICENSE");
+  if (!fs.existsSync(licensePath)) {
+    throw new Error("License file not found: LICENSE.");
   }
 
   const dist = path.join(root, "dist");
@@ -70,10 +70,9 @@ $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:COUNTING_MOMO_
   const staging = fs.mkdtempSync(path.join(dist, ".package-"));
   try {
     const directory = path.join(staging, "CountingMomo");
-    const dataDir = path.join(directory, "data");
-    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(directory, { recursive: true });
     fs.copyFileSync(exe, path.join(directory, "CountingMomo.exe"));
-    fs.copyFileSync(catalogPath, path.join(dataDir, "catalog.bin"));
+    fs.copyFileSync(licensePath, path.join(directory, "LICENSE"));
 
     const temporaryZip = path.join(staging, zipName);
     // 路径通过环境变量传入，不拼接到 PowerShell 命令中；压缩目录本身以保留顶层文件夹。
