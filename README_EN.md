@@ -23,7 +23,7 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game **Co
 2. Launch CountingMomo, choose the matching mode, and click **Start scan** (default stop key: **F10**).
 3. Once scanning completes, click **Copy result** or **Save JSON** (can be pasted or imported directly into [NUAN5.PRO](https://nuan5.pro/data)).
 
-> Sketches and Glow Up modes use the icon catalog at `data/catalog.bin` (bundled in releases; for local builds or manual updates, download [counting-momo-catalog.bin](https://nuan5.pro/assets/data/counting-momo-catalog.bin) to `data/catalog.bin`).
+> Sketches and Glow Up modes use the icon catalog at `data/catalog.bin`, which is automatically downloaded and hot-updated from [NUAN5.PRO](https://nuan5.pro/assets/data/counting-momo-catalog.bin) on startup or before scanning (and can be refreshed manually in Settings).
 
 ## Output Format
 
@@ -65,7 +65,7 @@ Clothing collection data export tool for *Infinity Nikki*. Scan the in-game **Co
 For architecture and development guidelines, see [AGENTS.md](AGENTS.md).
 
 ```powershell
-pnpm run build --release     # Build Release and sync resources
+pnpm run build --release     # Build Release
 pnpm run package             # Package portable zip
 cargo test                   # Run unit tests
 ```

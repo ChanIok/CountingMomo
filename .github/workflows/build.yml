@@ -72,14 +72,6 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Download scan catalog
-        run: |
-          New-Item -ItemType Directory -Force -Path data | Out-Null
-          curl.exe -fsSL --retry 3 --retry-delay 2 -o data/catalog.bin "https://nuan5.pro/assets/data/counting-momo-catalog.bin"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to download scan catalog."
-          }
-
       - name: Run tests
         run: cargo test
 
