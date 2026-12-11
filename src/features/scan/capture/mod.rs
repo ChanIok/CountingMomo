@@ -34,7 +34,7 @@ use windows::core::{Error as WinError, HSTRING, Interface};
 
 use crate::core::{Error, error, with_detail};
 use crate::features::scan::capture::comparison::ComparisonState;
-use crate::features::scan::state::{EventHandle, ScanControl, WorkerContext};
+use crate::features::scan::state::{EventHandle, ScanControl};
 use crate::features::scan::types::BoxRect;
 use crate::vision::{BgrImage, Rect};
 
@@ -442,8 +442,13 @@ pub fn source_time() -> i64 {
     (secs + rem) as i64
 }
 
-pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<(), Error> {
-    if ctx.capture.session.is_some() || ctx.capture.pool.is_some() || ctx.capture.item.is_some() {
+pub fn start(
+    capture: &mut CaptureState,
+    ctrl: &ScanControl,
+    hwnd: HWND,
+    settings: Settings,
+) -> Result<(), Error> {
+    if capture.session.is_some() || capture.pool.is_some() || capture.item.is_some() {
         return Err(with_detail(
             error("error.unexpected"),
             "capture_already_started",
@@ -494,11 +499,11 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             Arc::new(EventHandle::create_auto_reset().map_err(|e| win_err("capture_start", e))?);
         let callback_signal = Arc::clone(&frame_ready);
 
-        ctx.capture.frame_ready = Some(Arc::clone(&frame_ready));
-        *ctx.control.frame_ready.lock().unwrap() = Some(frame_ready);
-        ctx.capture.hwnd = hwnd;
-        ctx.capture.settings = settings;
-        ctx.capture.awaiting_target_size = true;
+        capture.frame_ready = Some(Arc::clone(&frame_ready));
+        *ctrl.frame_ready.lock().unwrap() = Some(frame_ready);
+        capture.hwnd = hwnd;
+        capture.settings = settings;
+        capture.awaiting_target_size = true;
 
         let levels = [D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
@@ -518,13 +523,12 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         }
         .map_err(|e| win_err("capture_start", e))?;
 
-        ctx.capture.device = device;
-        ctx.capture.context = context;
+        capture.device = device;
+        capture.context = context;
 
-        comparison::initialize(&mut ctx.capture)?;
+        comparison::initialize(capture)?;
 
-        let dxgi: IDXGIDevice = ctx
-            .capture
+        let dxgi: IDXGIDevice = capture
             .device
             .as_ref()
             .unwrap()
@@ -535,15 +539,15 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         let runtime_device: IDirect3DDevice = inspectable
             .cast()
             .map_err(|e| win_err("capture_start", e))?;
-        ctx.capture.runtime_device = Some(runtime_device.clone());
+        capture.runtime_device = Some(runtime_device.clone());
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| win_err("capture_start", e))?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForWindow(hwnd) }.map_err(|e| win_err("capture_start", e))?;
         let pool_size = item.Size().map_err(|e| win_err("capture_start", e))?;
-        ctx.capture.pool_size = pool_size;
-        ctx.capture.item = Some(item.clone());
+        capture.pool_size = pool_size;
+        capture.item = Some(item.clone());
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &runtime_device,
@@ -552,7 +556,7 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
             pool_size,
         )
         .map_err(|e| win_err("capture_start", e))?;
-        ctx.capture.pool = Some(pool.clone());
+        capture.pool = Some(pool.clone());
 
         let handler = TypedEventHandler::new(move |_, _| {
             callback_signal.signal();
@@ -561,12 +565,12 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
         let frame_token = pool
             .FrameArrived(&handler)
             .map_err(|e| win_err("capture_start", e))?;
-        ctx.capture.frame_token = Some(frame_token);
+        capture.frame_token = Some(frame_token);
 
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|e| win_err("capture_start", e))?;
-        ctx.capture.session = Some(session.clone());
+        capture.session = Some(session.clone());
         session
             .SetIsCursorCaptureEnabled(false)
             .map_err(|e| win_err("capture_start", e))?;
@@ -577,7 +581,7 @@ pub fn start(ctx: &mut WorkerContext, hwnd: HWND, settings: Settings) -> Result<
     })();
 
     if let Err(mut failure) = result {
-        if let Err(stop_err) = stop(&mut ctx.capture, &ctx.control) {
+        if let Err(stop_err) = stop(capture, ctrl) {
             failure.related.push(stop_err);
         }
         return Err(failure);

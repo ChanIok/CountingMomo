@@ -8,7 +8,7 @@ use windows::core::Result as WinResult;
 
 /// Scoped WinRT/COM apartment guard for the current thread.
 ///
-/// Declare before any COM/WinRT state (such as `AppState` or `WorkerContext`) so Rust's
+/// Declare before any COM/WinRT state (such as `AppState` or `ScanContext`) so Rust's
 /// reverse drop order releases every COM/WinRT interface before `RoUninitialize` tears down
 /// the apartment. `!Send` and `!Sync` because `RoUninitialize` must run on the initializing
 /// thread.

@@ -4,13 +4,13 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWNORMAL, ShowWindow};
 use windows::core::{PCWSTR, w};
 
-use crate::core::{AppState, Error, error};
-use crate::features::scan::catalog::{self, AppVersion, CatalogStatus};
+use crate::core::{AppState, AppVersion, Error, error};
+use crate::features::catalog::{self, CatalogStatus};
 use crate::features::scan::control;
 use crate::features::scan::job;
 use crate::features::scan::state::Request;
 use crate::features::scan::types::{Phase, Progress, ScanMode};
-use crate::features::{app_update, catalog_update, window};
+use crate::features::{app_update, window};
 use crate::ui::{button, composition, main_window, status_window};
 use crate::utils::file;
 use crate::utils::string::to_wide_os;
@@ -40,7 +40,7 @@ pub fn start(state: &AppState) {
             .or_else(|| {
                 file::data_directory()
                     .ok()
-                    .and_then(|dir| catalog_update::pending_exe_update(&dir, current_exe))
+                    .and_then(|dir| catalog::update::pending_exe_update(&dir, current_exe))
             });
         if let Some(req) = known_req {
             {
@@ -209,7 +209,7 @@ pub fn consume_updates(state: &AppState) {
         status_window::refresh(state, true);
         if outcome_mode != ScanMode::Compendium {
             main_window::refresh_catalog_status(state);
-            catalog_update::sync_pending_from_disk(state);
+            catalog::update::sync_pending_from_disk(state);
         }
     } else if running(state) {
         status_window::refresh(state, false);

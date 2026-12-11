@@ -4,21 +4,17 @@ use std::thread;
 use std::time::Instant;
 
 use crate::core::{AppState, Error, arg, error, error_with, i18n, text_key, with_detail};
-use crate::features::result::ExportData;
-use crate::features::scan::capture::{self, CaptureState};
+use crate::features::scan::capture;
+use crate::features::scan::context::{ScanContext, ScanInterrupt};
 use crate::features::scan::control;
 use crate::features::scan::diagnostics;
-use crate::features::scan::pages;
-use crate::features::scan::progress::post_scan_update;
-use crate::features::scan::rejuvenate;
-use crate::features::scan::runtime::{self, ScanInterrupt};
-use crate::features::scan::sketches;
-use crate::features::scan::state::{Request, Session, WorkerContext};
-use crate::features::scan::types::{Outcome, Phase, Progress, ScanMode};
+use crate::features::scan::modes;
+use crate::features::scan::state::Request;
+use crate::features::scan::types::{Outcome, Phase, Progress};
 use crate::features::window;
 use crate::utils::apartment::Apartment;
 
-pub fn execute(ctx: &mut WorkerContext) -> Outcome {
+pub fn execute(ctx: &mut ScanContext) -> Outcome {
     let mode = ctx.request.mode;
     let mut outcome = Outcome {
         mode,
@@ -35,42 +31,13 @@ pub fn execute(ctx: &mut WorkerContext) -> Outcome {
         pre_failure = Some(err);
     }
 
-    let mut completed = false;
+    let mut completed_export = None;
     if let Some(err) = pre_failure {
         outcome.status = Phase::Failed;
         outcome.message = err;
     } else {
-        let run = match mode {
-            ScanMode::Compendium => (|| -> Result<(), ScanInterrupt> {
-                runtime::prepare_window(ctx)?;
-                runtime::start_capture(ctx)?;
-                runtime::enter_menu(ctx)?;
-                let catalog = runtime::catalog(ctx);
-                for group in &catalog.groups {
-                    runtime::expand(ctx, group)?;
-                    for icon in &group.categories {
-                        runtime::select(ctx, group, icon)?;
-                        let values = pages::read_all_pages(ctx)?;
-                        runtime::accept(ctx, icon.definition.id, values);
-                    }
-                }
-                ctx.session.export =
-                    ExportData::Compendium(std::mem::take(&mut ctx.session.results));
-                runtime::publish(ctx);
-                Ok(())
-            })(),
-            ScanMode::Sketches => (|| -> Result<(), ScanInterrupt> {
-                runtime::prepare_catalog_window(ctx)?;
-                sketches::run(ctx)
-            })(),
-            ScanMode::Rejuvenate => (|| -> Result<(), ScanInterrupt> {
-                runtime::prepare_catalog_window(ctx)?;
-                rejuvenate::run(ctx)
-            })(),
-        };
-
-        match run {
-            Ok(()) => completed = true,
+        match modes::run(ctx) {
+            Ok(export) => completed_export = Some(export),
             Err(ScanInterrupt::Stop(err)) => {
                 outcome.status = Phase::Stopped;
                 outcome.message = err;
@@ -103,14 +70,14 @@ pub fn execute(ctx: &mut WorkerContext) -> Outcome {
         outcome.warning = warning;
     }
 
-    if completed {
+    if let Some(export) = completed_export {
         outcome.status = Phase::Completed;
-        outcome.export = std::mem::take(&mut ctx.session.export);
-        outcome.summaries = std::mem::take(&mut ctx.session.summaries);
+        outcome.export = export;
+        outcome.summaries = std::mem::take(&mut ctx.summaries);
     }
 
-    if !ctx.session.trace.sanity_issues.is_empty() {
-        let issues = &ctx.session.trace.sanity_issues;
+    if !ctx.trace.sanity_issues.is_empty() {
+        let issues = &ctx.trace.sanity_issues;
         let count = issues.len();
         let mut categories: Vec<String> = Vec::new();
         for issue in issues {
@@ -201,16 +168,11 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
             let (outcome, original_window) = {
                 // Keep `_apartment` alive until `ctx` (holding WGC/COM objects) has dropped.
                 let apartment = Apartment::init_mta();
-                let mut ctx = WorkerContext {
-                    control: ctrl.clone(),
-                    request,
-                    original_window,
-                    capture: CaptureState::default(),
-                    session: Session::default(),
-                };
+                let mut ctx = ScanContext::new(ctrl.clone(), request, original_window);
 
                 let mut outcome = if let Err(ref err) = apartment {
                     Outcome {
+                        mode: ctx.request.mode,
                         status: Phase::Failed,
                         message: with_detail(
                             error("error.unexpected"),
@@ -231,6 +193,7 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
                             let _ = capture::stop(&mut ctx.capture, &ctx.control);
                             let _ = window::restore(&mut ctx.original_window);
                             Outcome {
+                                mode: ctx.request.mode,
                                 status: Phase::Failed,
                                 message: msg,
                                 ..Default::default()
@@ -254,7 +217,6 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
                     }
                 }
 
-                runtime::release_run(&mut ctx);
                 (outcome, ctx.original_window)
             };
 
@@ -269,7 +231,7 @@ pub fn start(state: &AppState, request: Request) -> Result<(), Error> {
                 }
             };
             if notify {
-                post_scan_update(&ctrl);
+                ctrl.post_update();
             }
         });
 

@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::core::AppState;
 use crate::features::scan::state::ScanControl;
+use crate::features::window::CancelSignal;
 
 pub const STOP_HOTKEY_ID: i32 = 1;
 
@@ -79,4 +80,14 @@ pub fn stop_requested(ctrl: &ScanControl) -> bool {
         }
     }
     ctrl.stop.load(Ordering::Acquire)
+}
+
+impl CancelSignal for ScanControl {
+    fn is_cancelled(&self) -> bool {
+        stop_requested(self)
+    }
+
+    fn cancel(&self) {
+        request_stop(self);
+    }
 }

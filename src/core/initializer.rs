@@ -1,7 +1,7 @@
 use crate::core::app_state::AppState;
 use crate::core::message::Error;
 use crate::core::{i18n, startup};
-use crate::features::{app_update, catalog_update, scan, settings, window};
+use crate::features::{app_update, catalog, scan, settings, window};
 use crate::ui::{composition, main_window, status_window, theme};
 
 pub fn initialize_application(
@@ -34,7 +34,7 @@ pub fn initialize_application(
     main_window::refresh(state);
     app_update::cleanup_stale_files();
     app_update::start_auto(state);
-    catalog_update::start_auto(state);
+    catalog::update::start_auto(state);
 
     Ok(startup::Action::Run)
 }

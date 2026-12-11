@@ -1,12 +1,65 @@
 use crate::core::{Error, error, with_detail};
-use crate::features::scan::layout;
-use crate::features::scan::pages::PageTemplates;
-use crate::features::scan::types::{
-    Anchor, AnchorMatch, AnchorTemplate, BottomResult, BoxRect, Layout, Page, Row, Sample,
-};
+use crate::features::scan::modes::compendium::layout::{self, Layout};
+use crate::features::scan::types::BoxRect;
 use crate::utils::image;
 use crate::vision::ops::match_template_ccoeff_normed_u8;
 use crate::vision::{BgrImage, GrayImage, Rect};
+
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub column: i32,
+    pub owned: i32,
+    pub hidden: bool,
+    pub name: GrayImage,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Row {
+    pub y: i32,
+    pub cards: Vec<Sample>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BottomResult {
+    pub at_bottom: bool,
+    #[allow(dead_code)]
+    pub clear_fraction: f64,
+    #[allow(dead_code)]
+    pub contrast_median: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub rows: Vec<Row>,
+    pub phase: i32,
+    pub bottom: BottomResult,
+    pub single_page: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnchorTemplate {
+    pub row: i32,
+    pub column: i32,
+    pub pixels: GrayImage,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Anchor {
+    pub y: i32,
+    pub span_rows: i32,
+    pub templates: Vec<AnchorTemplate>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnchorMatch {
+    pub valid: bool,
+    pub displacement: i32,
+}
+
+#[derive(Default)]
+pub struct PageTemplates {
+    pub hidden_question: GrayImage,
+}
 
 const SHELL_LEFT_OUTER: BoxRect = [-5, 10, -2, 63];
 const SHELL_LEFT_INNER: BoxRect = [2, 10, 5, 63];
@@ -87,7 +140,7 @@ fn corner_contrast(gray: &GrayImage, x: i32, y: i32) -> f64 {
 
 const HIDDEN_QUESTION_PNG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/resources/scan/hidden_question.png"
+    "/resources/compendium/hidden_question.png"
 ));
 
 fn load_template(bytes: &[u8], name: &str, search_rect: BoxRect) -> Result<GrayImage, Error> {
@@ -450,14 +503,13 @@ mod tests {
 
     #[test]
     fn locate_anchor_detects_exact_scroll_displacement() {
-        let layout = crate::features::scan::layout::get_layout();
+        let layout = layout::get_layout();
         let w = layout.reference_size[0] as usize;
         let h = layout.reference_size[1] as usize;
         let mut raw = vec![180u8; w * h * 3];
 
-        // Stamp unique 100x20 textured name strips for 2 rows x 3 columns at shifted Y positions.
         let anchor_y = 2000i32;
-        let displacement = 528i32; // 6 rows scrolled down
+        let displacement = 528i32;
         let target_y = anchor_y - displacement;
         let name_w = (layout.name_tracking_rect[2] - layout.name_tracking_rect[0]) as usize;
         let name_h = (layout.name_tracking_rect[3] - layout.name_tracking_rect[1]) as usize;

@@ -1,19 +1,15 @@
-pub mod vision;
-
 use std::time::{Duration, Instant};
 
 use crate::core::{Error, error, with_detail};
 use crate::features::scan::capture::{self, Frame};
-use crate::features::scan::layout;
-use crate::features::scan::pages::vision::{
-    detect_bottom, load_templates, locate_anchor, make_anchor, read_page,
+use crate::features::scan::context::{FRAME_TIMEOUT, ScanContext, ScanInterrupt};
+use crate::features::scan::modes::compendium::layout;
+use crate::features::scan::modes::compendium::pages_vision::{
+    Anchor, Page, PageTemplates, detect_bottom, load_templates, locate_anchor, make_anchor,
+    read_page,
 };
-use crate::features::scan::progress::publish_progress;
-use crate::features::scan::runtime::{self, ScanInterrupt};
-use crate::features::scan::state::WorkerContext;
-use crate::features::scan::types::{Anchor, Page, Stage};
+use crate::features::scan::types::Stage;
 use crate::features::window;
-use crate::vision::{BgrImage, GrayImage};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrollPlan {
@@ -24,16 +20,10 @@ pub struct ScrollPlan {
 #[derive(Default)]
 pub struct CategoryState {
     pub values: Vec<i32>,
-    pub last_image: BgrImage,
     pub last_frame_source_time: i64,
     pub previous: Page,
     pub accepted_rows: usize,
     pub previous_start: usize,
-}
-
-#[derive(Default)]
-pub struct PageTemplates {
-    pub hidden_question: GrayImage,
 }
 
 #[derive(Default)]
@@ -56,18 +46,18 @@ struct Observation {
 }
 
 fn wait_page(
-    ctx: &mut WorkerContext,
+    ctx: &mut ScanContext,
+    pages: &mut PagesState,
     previous: Option<&Page>,
     anchor: Option<&Anchor>,
     mut after_source_time: i64,
 ) -> Result<Observation, Error> {
     let layout = layout::get_layout();
-    let target = ctx.session.resources.target;
-    let deadline = Instant::now() + Duration::from_secs_f64(ctx.session.resources.frame_timeout);
+    let deadline = Instant::now() + Duration::from_secs_f64(FRAME_TIMEOUT);
     let mut initial = if previous.is_some() {
         None
     } else {
-        ctx.session.pages.category_frame.clone()
+        pages.category_frame.clone()
     };
     let mut require_change = false;
     let mut stage: &'static str = if previous.is_some() {
@@ -78,19 +68,12 @@ fn wait_page(
     let mut last_error: Option<Error> = None;
 
     while Instant::now() < deadline {
-        window::check(&ctx.control, &target, true)?;
+        ctx.check_window()?;
 
         let frame = if let Some(first) = initial.take() {
             Ok(Some(first))
         } else {
-            let ctrl = &ctx.control;
-            capture::wait_stable_frame(
-                &mut ctx.capture,
-                after_source_time,
-                deadline,
-                || window::check(ctrl, &target, true),
-                require_change,
-            )
+            ctx.wait_stable_frame(after_source_time, deadline, require_change)
         };
 
         let frame = match frame {
@@ -114,8 +97,7 @@ fn wait_page(
 
         after_source_time = frame.source_time;
         require_change = true;
-        ctx.session.pages.category.last_image = frame.bgr.clone();
-        ctx.session.pages.category.last_frame_source_time = frame.source_time;
+        pages.category.last_frame_source_time = frame.source_time;
 
         let bottom = detect_bottom(&frame.bgr);
         let mut displacement = 0;
@@ -148,7 +130,7 @@ fn wait_page(
         let page = match read_page(
             &frame.bgr,
             layout,
-            &ctx.session.pages.templates,
+            &pages.templates,
             phase,
             previous.is_none(),
             bottom,
@@ -199,32 +181,26 @@ fn append_page(values: &mut Vec<i32>, page: &Page, first_new: usize) {
     }
 }
 
-fn accept_page(ctx: &mut WorkerContext, page: &Page, first_new: usize) {
-    append_page(&mut ctx.session.pages.category.values, page, first_new);
-    let count = ctx.session.pages.category.values.len() as i32;
-    let progress = &mut ctx.session.progress;
-    progress.accepted_count += count - progress.category_count;
-    progress.category_count = count;
-    publish_progress(ctx);
+fn accept_page(ctx: &mut ScanContext, pages: &mut PagesState, page: &Page, first_new: usize) {
+    append_page(&mut pages.category.values, page, first_new);
+    let count = pages.category.values.len() as i32;
+    ctx.progress.accepted_count += count - ctx.progress.category_count;
+    ctx.progress.category_count = count;
+    ctx.publish_progress();
 }
 
-fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
+fn collect_pages(ctx: &mut ScanContext, pages: &mut PagesState) -> Result<(), Error> {
     let layout = layout::get_layout();
-    let target = ctx.session.resources.target;
+    let target = ctx.target;
 
-    let initial_time = ctx
-        .session
-        .pages
-        .category_frame
-        .as_ref()
-        .map_or(0, |f| f.source_time);
-    let first = wait_page(ctx, None, None, initial_time)?;
+    let initial_time = pages.category_frame.as_ref().map_or(0, |f| f.source_time);
+    let first = wait_page(ctx, pages, None, None, initial_time)?;
 
     let first_rows = first.page.rows.len();
-    accept_page(ctx, &first.page, 0);
-    ctx.session.pages.category.previous = first.page;
-    ctx.session.pages.category.accepted_rows = first_rows;
-    ctx.session.pages.category.previous_start = 0;
+    accept_page(ctx, pages, &first.page, 0);
+    pages.category.previous = first.page;
+    pages.category.accepted_rows = first_rows;
+    pages.category.previous_start = 0;
 
     let target_pixels = layout.safe_y[1]
         - layout.scrolled_safe_top
@@ -233,7 +209,7 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
 
     for index in 1.. {
         let done = {
-            let prev = &ctx.session.pages.category.previous;
+            let prev = &pages.category.previous;
             prev.bottom.at_bottom || prev.single_page
         };
         if done {
@@ -249,34 +225,33 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
             return Err(with_detail(error("error.scan.interrupted"), "scroll_limit"));
         }
 
-        window::check(&ctx.control, &target, true)?;
-        let anchor = make_anchor(&ctx.session.pages.category.previous, layout, OVERLAP_ROWS)?;
+        ctx.check_window()?;
+        let anchor = make_anchor(&pages.category.previous, layout, OVERLAP_ROWS)?;
         let location = window::scroll_point(&target, &layout.scroll_rect)?;
 
-        let calibrating = ctx.session.pages.scroll.page_notches == 0;
+        let calibrating = pages.scroll.page_notches == 0;
         let notches = if calibrating {
             CALIBRATION_NOTCHES
         } else {
-            ctx.session.pages.scroll.page_notches
+            pages.scroll.page_notches
         };
 
-        window::scroll(&ctx.control, &target, location, notches)?;
-        let after_source_time = ctx
-            .session
-            .pages
+        window::scroll(&*ctx.control, &target, location, notches)?;
+        let after_source_time = pages
             .category
             .last_frame_source_time
             .max(capture::source_time());
 
-        let previous_snapshot = ctx.session.pages.category.previous.clone();
+        let previous_snapshot = pages.category.previous.clone();
         let obs = wait_page(
             ctx,
+            pages,
             Some(&previous_snapshot),
             Some(&anchor),
             after_source_time,
         )?;
 
-        let plan = &mut ctx.session.pages.scroll;
+        let plan = &mut pages.scroll;
         if plan.pixels_per_notch > 0.0
             && !obs.page.bottom.at_bottom
             && ((obs.displacement as f64) - (notches as f64) * plan.pixels_per_notch).abs()
@@ -299,8 +274,8 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
                 .clamp(1, window::MAX_WHEEL_NOTCHES);
         }
 
-        let current_start = ctx.session.pages.category.previous_start + obs.advance as usize;
-        let accepted_rows = ctx.session.pages.category.accepted_rows;
+        let current_start = pages.category.previous_start + obs.advance as usize;
+        let accepted_rows = pages.category.accepted_rows;
         if current_start > accepted_rows {
             return Err(with_detail(
                 error("error.scan.interrupted"),
@@ -309,32 +284,34 @@ fn collect_pages(ctx: &mut WorkerContext) -> Result<(), Error> {
         }
 
         let first_new = accepted_rows.saturating_sub(current_start);
-        accept_page(ctx, &obs.page, first_new);
+        accept_page(ctx, pages, &obs.page, first_new);
         let new_rows = obs.page.rows.len();
-        ctx.session.pages.category.accepted_rows = accepted_rows.max(current_start + new_rows);
-        ctx.session.pages.category.previous = obs.page;
-        ctx.session.pages.category.previous_start = current_start;
+        pages.category.accepted_rows = accepted_rows.max(current_start + new_rows);
+        pages.category.previous = obs.page;
+        pages.category.previous_start = current_start;
     }
 
     Ok(())
 }
 
-pub fn begin(ctx: &mut WorkerContext) -> Result<(), ScanInterrupt> {
-    let templates = runtime::must(&ctx.control, load_templates())?;
-    ctx.session.pages.templates = templates;
-    Ok(())
+pub fn prepare(ctx: &ScanContext) -> Result<PagesState, ScanInterrupt> {
+    let templates = ctx.must(load_templates())?;
+    Ok(PagesState {
+        templates,
+        ..Default::default()
+    })
 }
 
-pub fn read_all_pages(ctx: &mut WorkerContext) -> Result<Vec<i32>, ScanInterrupt> {
-    ctx.session.pages.category_frame = ctx.session.menu.last_frame.clone();
-    ctx.session.progress.stage = Stage::Collecting;
-    publish_progress(ctx);
-    ctx.session.pages.category = CategoryState::default();
-    runtime::must(
-        &ctx.control,
-        window::check(&ctx.control, &ctx.session.resources.target, true),
-    )?;
-    let res = collect_pages(ctx);
-    runtime::must(&ctx.control, res)?;
-    Ok(std::mem::take(&mut ctx.session.pages.category.values))
+pub fn read_all_pages(
+    ctx: &mut ScanContext,
+    pages: &mut PagesState,
+    initial_frame: Option<Frame>,
+) -> Result<Vec<i32>, ScanInterrupt> {
+    pages.category_frame = initial_frame;
+    ctx.set_stage(Stage::Collecting);
+    pages.category = CategoryState::default();
+    ctx.must(ctx.check_window())?;
+    let res = collect_pages(ctx, pages);
+    ctx.must(res)?;
+    Ok(std::mem::take(&mut pages.category.values))
 }

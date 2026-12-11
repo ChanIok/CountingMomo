@@ -19,9 +19,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
 
-use crate::core::{AppState, Error, error, startup, with_detail};
+use crate::core::{AppState, AppVersion, Error, error, startup, with_detail};
 use crate::features::scan;
-use crate::features::scan::catalog::AppVersion;
 use crate::ui::main_window;
 use crate::utils::{crypto, file, http, string::to_wide_os};
 

@@ -64,7 +64,7 @@ CI verifies Rust formatting with `cargo fmt --check`.
 ### Single-Process Native Model
 The application runs as a single native Win32 process with clear thread responsibilities:
 - **Main UI Thread**: Runs the Win32 message loop (STA COM), renders native Direct2D/DirectComposition UI (main panel and transparent status overlay), and handles user interactions.
-- **Scan Task Thread**: A single synchronous worker thread (MTA COM) owning its isolated `WorkerContext` (capture session, menu/pages session, window restoration state).
+- **Scan Task Thread**: A single synchronous worker thread (MTA COM) owning its isolated `ScanContext` (capture session, window restoration state, progress, diagnostic trace).
 - **WGC Frame Callback**: Frame-arrived events only signal an auto-reset Win32 event handle; they never fetch frames or invoke Direct3D directly.
 
 ### Module Architecture
@@ -72,31 +72,34 @@ The application runs as a single native Win32 process with clear thread responsi
   - `core::app_state`: root `AppState` holding per-subsystem `RefCell` states on the UI thread (reentrant Win32 calls drop borrows before invoking Win32)
   - `core::initializer` & `core::shutdown`: explicit application lifecycle orchestration
   - `core::startup`: single-instance `Local\CountingMomo.SingleInstance` mutex check and UAC elevation (`runas`)
+  - `core::version`: `AppVersion` semantic version parsing, serialization, and comparison
   - `core::message` & `core::i18n`: structured error model and build-time validated bilingual localization
 - `vision::*` — self-contained pure-Rust image & CV primitives:
   - `vision::image`: `BgrImage`, `GrayImage`, `FloatImage`, `Point`, `Rect`, BT.601 grayscale conversion, population mean/stddev, reductions
-  - `vision::ops`: separable `f32` Gaussian blur (`BORDER_REFLECT_101`), integral-image `TM_CCOEFF_NORMED` template matching
+  - `vision::ops`: separable `f32` Gaussian blur (`BORDER_REFLECT_101`), integral-image `TM_CCOEFF_NORMED` template matching, area-box BGR-to-RGB downsampling, and `zncc_u8`
 - `features::*` — business logic and hardware integration:
-  - `features::scan`: synchronous worker script in `job`/`runtime`, shared `Arc<ScanControl>` channel (`AtomicBool` + `Mutex` + `PostMessageW`), layout geometry (`layout`), hotkey/cancellation (`control`), diagnostics (`diagnostics`), progress (`progress`), and UI orchestration (`usecase`)
-    - `features::scan::menu`: compendium category menu domain (`mod`, `vision`, `constants`)
-    - `features::scan::pages`: compendium page scan domain (`mod`, `vision`)
-    - `features::scan::catalog`: binary `catalog.bin` loader, resolution-independent reference-space transforms, icon/portrait/level classifiers, scrollbar detection, and Hungarian 1-to-1 matcher with exact assignment margins
-    - `features::scan::sketches`: Sketches mode scanner (outfit grids, crafting detail view, and single-item sketch grids)
-    - `features::scan::rejuvenate`: Glow Up mode scanner (23-category navigation, card/level reading, and multi-frame fusion)
+  - `features::catalog`: independent catalog domain (`mod`: `N5CM` v2 binary loader, version negotiation, metadata inspection; `update`: WinHTTP hot-updater using `ETag`/`Last-Modified` conditional requests, 24-hour cache in `data/catalog.meta.json`, automatic download when missing/invalid, force refresh from Settings, and executable update prompts)
+  - `features::app_update`: self-updater for the CountingMomo executable (version check, download, SHA-256 verification, atomic swap and restart)
+  - `features::scan`: mode-agnostic scan host and isolated scan modes:
+    - Host: `job` (worker thread lifecycle, unwind/cleanup, sanity warnings), `context` (`ScanContext`, window/capture/catalog setup, frame settling), `state` (`ScanControl`, UI-thread `State`), `types` (`ScanMode`, `Phase`, `Stage`, `Progress`, `Outcome`), `control` (global stop hotkey & `window::CancelSignal` impl), `diagnostics` (`DiagnosticTrace` & UID-redacted report writer), `usecase` (UI orchestration)
     - `features::scan::capture`: WGC capture session, D3D11 device/staging textures, and HLSL `cs_5_0` GPU stability compute shader (`mod`, `comparison`)
-  - `features::catalog_update`: WinHTTP hot-updater for `data/catalog.bin` using `ETag`/`Last-Modified` conditional requests, 24-hour local cache metadata (`data/catalog.meta.json`), automatic download when missing/invalid (on startup, activation, or before Sketches/Glow Up scan), force refresh from Settings, and executable update prompts opening GitHub Releases when a newer app version is required
-  - `features::window`: game window detection, temporary vertical borderless resize, and window restore
+    - `features::scan::shared`: shared scan-domain CV and scrolling primitives (`ui_transform`, `matcher` with Hungarian 1-to-1 matching & exact assignment margins, `visual` with scrollbar/shift/pill/phase helpers, `grid` with scroll/stall/row-alignment helpers)
+    - `features::scan::modes`: equal, self-contained mode implementations dispatched by `modes::run`:
+      - `modes::compendium`: Compendium mode (`layout`, `menu`, `menu_vision`, `pages`, `pages_vision`)
+      - `modes::sketches`: Sketches mode (`mod`, `vision`, `suit_grid`, `suit_detail`, `item_grid`)
+      - `modes::rejuvenate`: Glow Up mode (`mod`, `vision`, `grid`)
+  - `features::window`: game window detection, temporary vertical borderless resize, on-demand panning, input dispatch, and window restore (decoupled from `features::scan` via `CancelSignal`)
   - `features::result`: per-mode scan result storage, JSON serialization, and clipboard/file export
   - `features::settings`: persistent user settings in `data/settings.json` (theme, language, stop key, debug trace, active scan mode)
 - `ui::*` — native Win32 / Direct2D / DirectComposition presentation:
   - `main_window`: layout, Direct2D painter, Win32 window procedure, keyboard navigation, stop-key recording
   - `status_window`: non-activating bottom-right overlay on the game monitor with pulsing status indicator
   - `theme`, `composition`, `backdrop`, `button`, `drawing`, `shared_render_resources`: custom D2D/DComp controls, light/dark/high-contrast themes, Mica/Acrylic backdrop effects
-- `utils::*` — shared utilities: `apartment` (WinRT/COM RAII apartment guard), `file`, `image` (WIC PNG), `string` (UTF-16 helpers), `clipboard`, `timer` (high-resolution waitable timer)
+- `utils::*` — shared utilities: `apartment` (WinRT/COM RAII apartment guard), `crypto`, `http`, `file`, `image` (WIC PNG), `string` (UTF-16 helpers), `clipboard`, `timer` (high-resolution waitable timer)
 
 ### Key Patterns & Invariants
 - **GPU Stability Verification**: After input, the scan thread compares the WGC texture against a GPU reference texture via a D3D11 compute shader over the configured comparison rectangle (with optional channel-tolerance thresholds for dynamic backgrounds). A frame is declared stable after remaining unchanged for `0.25s`, and only the stable frame is staged and read back to CPU. All three scan modes run at 960x3840 (1:4) borderless vertical; when an interactive target lies outside the primary monitor work area (or is obscured), `features::window` pans the game window on demand to bring it into view and leaves it there until another interaction requires panning.
-- **Embedded Static Templates**: Category icons (`resources/categories/*.png`) and `resources/scan/hidden_question.png` are compiled into the executable via `include_bytes!` and decoded through WIC in memory; only `data/catalog.bin` is fetched externally at runtime so game updates can hot-swap it without rebuilding.
+- **Embedded Static Templates**: Compendium templates (`resources/compendium/categories/*.png`, `resources/compendium/search.png`, and `resources/compendium/hidden_question.png`) are compiled into the executable via `include_bytes!` and decoded through WIC in memory; only `data/catalog.bin` is fetched externally at runtime so game updates can hot-swap it without rebuilding.
 - **Win32 Reentrancy Safety**: UI state subsystems use separate `RefCell`s inside `AppState`. Window procedures and helpers drop borrows before invoking reentrant Win32 calls (`CreateWindowExW`, `DestroyWindow`, `ShowWindow`, `SetWindowPos`, `SetCapture`/`ReleaseCapture`, `MessageBoxW`, `GetSaveFileNameW`).
 - **Portable Data Storage**: Runtime data resides strictly in `data/` adjacent to the executable (`data/catalog.bin`, `data/catalog.meta.json`, `data/settings.json`, `data/diagnostics/`). AppData is not used.
 

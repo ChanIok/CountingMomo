@@ -15,12 +15,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
 
-use crate::core::{AppState, Error, arg, error, message_with, with_detail};
-use crate::features::scan::catalog::{
-    self, AppVersion, CatalogMetadata, CatalogStatus, CatalogValidation, ExeUpdateRequirement,
-    ScanCatalog,
+use crate::core::{AppState, AppVersion, Error, arg, error, message_with, with_detail};
+use crate::features::app_update;
+use crate::features::catalog::{
+    self, CatalogMetadata, CatalogStatus, CatalogValidation, ExeUpdateRequirement, ScanCatalog,
 };
-use crate::features::{app_update, scan};
 use crate::ui::main_window;
 use crate::utils::{file, http, string::to_wide_os};
 
@@ -541,9 +540,6 @@ fn start_check(state: &AppState, force: bool) {
     if state.main_window.borrow().closing {
         return;
     }
-    if force && scan::running(state) {
-        return;
-    }
     if state.catalog_update.borrow().checking {
         return;
     }
@@ -817,7 +813,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
 
-    use crate::features::scan::catalog::tests::build_synthetic_catalog;
+    use crate::features::catalog::tests::build_synthetic_catalog;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
