@@ -1,14 +1,73 @@
 use std::fs;
+use std::time::Instant;
 
 use serde::Serialize;
 
 use crate::core::{Error, error, with_detail};
-use crate::features::scan::catalog::UiTransform;
-use crate::features::scan::state::WorkerContext;
+use crate::features::scan::context::ScanContext;
+use crate::features::scan::shared::UiTransform;
 use crate::features::scan::types::{CategorySummary, Outcome, Phase, Progress, ScanMode};
 use crate::utils::string::path_utf8;
 use crate::utils::{file, image};
 use crate::vision::{BgrImage, Rect};
+
+const MAX_TRACE_SNAPSHOTS: usize = 12;
+
+pub struct DiagnosticTrace {
+    pub started: Instant,
+    pub always_save: bool,
+    pub lines: Vec<String>,
+    pub sanity_issues: Vec<String>,
+    pub snapshots: Vec<(String, BgrImage)>,
+}
+
+impl Default for DiagnosticTrace {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            always_save: false,
+            lines: Vec::new(),
+            sanity_issues: Vec::new(),
+            snapshots: Vec::new(),
+        }
+    }
+}
+
+impl DiagnosticTrace {
+    pub fn new(always_save: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            always_save,
+            lines: Vec::new(),
+            sanity_issues: Vec::new(),
+            snapshots: Vec::new(),
+        }
+    }
+
+    pub fn log(&mut self, msg: impl AsRef<str>) {
+        let dt = self.started.elapsed().as_secs_f64();
+        self.lines.push(format!("[+{dt:06.2}s] {}", msg.as_ref()));
+    }
+
+    pub fn issue(
+        &mut self,
+        msg: impl Into<String>,
+        frame: Option<&BgrImage>,
+        snap_name: Option<&str>,
+    ) {
+        let text = msg.into();
+        let dt = self.started.elapsed().as_secs_f64();
+        self.lines.push(format!("[+{dt:06.2}s] [SANITY] {text}"));
+        self.sanity_issues.push(text);
+        if let (Some(img), Some(name)) = (frame, snap_name)
+            && !img.is_empty()
+            && self.snapshots.len() < MAX_TRACE_SNAPSHOTS
+            && !self.snapshots.iter().any(|(n, _)| n == name)
+        {
+            self.snapshots.push((name.to_string(), img.clone()));
+        }
+    }
+}
 
 fn redact_uid(img: &mut BgrImage) {
     let w = img.width() as i32;
@@ -40,8 +99,8 @@ struct Report<'a> {
     image_error: Option<&'a Error>,
 }
 
-pub fn save(ctx: &WorkerContext, outcome: &mut Outcome) -> Result<(), Error> {
-    let trace = &ctx.session.trace;
+pub fn save(ctx: &ScanContext, outcome: &mut Outcome) -> Result<(), Error> {
+    let trace = &ctx.trace;
     let should_save = outcome.status == Phase::Failed
         || !outcome.warning.is_empty()
         || trace.always_save
@@ -66,30 +125,14 @@ pub fn save(ctx: &WorkerContext, outcome: &mut Outcome) -> Result<(), Error> {
         Some(first) => first.related.push(err),
     };
 
-    if outcome.status == Phase::Failed || !outcome.warning.is_empty() {
-        let category = &ctx.session.pages.category;
-        let menu = &ctx.session.menu;
-        let selected_image = if let Some(frame) = ctx.session.last_frame.as_ref() {
-            Some(frame)
-        } else if !category.last_image.is_empty()
-            && menu
-                .last_frame
-                .as_ref()
-                .is_none_or(|frame| category.last_frame_source_time >= frame.source_time)
-        {
-            Some(&category.last_image)
-        } else {
-            menu.last_frame.as_ref().map(|frame| &frame.bgr)
-        };
-
-        if let Some(src) = selected_image
-            && !src.is_empty()
-        {
-            let mut copy = src.clone();
-            redact_uid(&mut copy);
-            if let Err(err) = image::save_png(&directory.join("failure.png"), &copy) {
-                record_img_err(err);
-            }
+    if (outcome.status == Phase::Failed || !outcome.warning.is_empty())
+        && let Some(src) = ctx.last_frame.as_ref()
+        && !src.is_empty()
+    {
+        let mut copy = src.clone();
+        redact_uid(&mut copy);
+        if let Err(err) = image::save_png(&directory.join("failure.png"), &copy) {
+            record_img_err(err);
         }
     }
 
@@ -114,7 +157,7 @@ pub fn save(ctx: &WorkerContext, outcome: &mut Outcome) -> Result<(), Error> {
     let summaries: &[CategorySummary] = if !outcome.summaries.is_empty() {
         &outcome.summaries
     } else {
-        &ctx.session.summaries
+        &ctx.summaries
     };
 
     let report = Report {
@@ -123,8 +166,8 @@ pub fn save(ctx: &WorkerContext, outcome: &mut Outcome) -> Result<(), Error> {
         mode: outcome.mode,
         created_at: &created_at,
         status: outcome.status,
-        progress: &ctx.session.progress,
-        navigation_stage: &ctx.session.menu.stage,
+        progress: &ctx.progress,
+        navigation_stage: &ctx.navigation_stage,
         message: &outcome.message,
         warning: &outcome.warning,
         elapsed_seconds: outcome.elapsed_seconds,

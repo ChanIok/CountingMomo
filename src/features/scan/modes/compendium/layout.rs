@@ -1,5 +1,21 @@
-use crate::features::scan::types::{BoxRect, Layout};
+use crate::features::scan::types::BoxRect;
 use crate::vision::Rect;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Layout {
+    pub reference_size: [i32; 2],
+    pub stability_rect: BoxRect,
+    pub columns: [i32; 3],
+    pub columns_without_scrollbar: [i32; 3],
+    pub first_row_y: i32,
+    pub row_step: i32,
+    pub card_size: [i32; 2],
+    pub safe_y: [i32; 2],
+    pub scrolled_safe_top: i32,
+    pub bottom_safe_y: i32,
+    pub scroll_rect: BoxRect,
+    pub name_tracking_rect: BoxRect,
+}
 
 const LAYOUT: Layout = Layout {
     reference_size: [960, 3840],

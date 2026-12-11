@@ -1,4 +1,4 @@
-use crate::vision::image::{FloatImage, GrayImage};
+use crate::vision::image::{BgrImage, FloatImage, GrayImage};
 
 #[inline]
 fn reflect_101(mut index: isize, len: usize) -> usize {
@@ -232,6 +232,100 @@ pub fn match_template_ccoeff_normed_u8(image: &GrayImage, templ: &GrayImage) -> 
     let img_f = image.to_f32();
     let tpl_f = templ.to_f32();
     match_template_ccoeff_normed_f32(&img_f, &tpl_f)
+}
+
+/// Area-box downsample a BGR region into packed RGB (`tw * th * 3`).
+pub fn downsample_bgr_to_rgb(
+    bgr: &BgrImage,
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+    tw: usize,
+    th: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; tw * th * 3];
+    let sw = bgr.width();
+    let sh = bgr.height();
+    if sw == 0 || sh == 0 || rw <= 0.0 || rh <= 0.0 {
+        return out;
+    }
+    let data = bgr.as_bytes();
+
+    for ty in 0..th {
+        let y0 = ry + (ty as f64 * rh) / th as f64;
+        let y1 = ry + ((ty + 1) as f64 * rh) / th as f64;
+        let iy0 = (y0.floor() as isize).max(0) as usize;
+        let iy1 = (y1.ceil() as isize).clamp(0, sh as isize) as usize;
+
+        for tx in 0..tw {
+            let x0 = rx + (tx as f64 * rw) / tw as f64;
+            let x1 = rx + ((tx + 1) as f64 * rw) / tw as f64;
+            let ix0 = (x0.floor() as isize).max(0) as usize;
+            let ix1 = (x1.ceil() as isize).clamp(0, sw as isize) as usize;
+
+            let mut r = 0.0f64;
+            let mut g = 0.0f64;
+            let mut b = 0.0f64;
+            let mut wsum = 0.0f64;
+
+            for y in iy0..iy1 {
+                let wy = ((y + 1) as f64).min(y1) - (y as f64).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_base = y * sw;
+                for x in ix0..ix1 {
+                    let wx = ((x + 1) as f64).min(x1) - (x as f64).max(x0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let off = (row_base + x) * 3;
+                    b += data[off] as f64 * w;
+                    g += data[off + 1] as f64 * w;
+                    r += data[off + 2] as f64 * w;
+                    wsum += w;
+                }
+            }
+
+            if wsum > 0.0 {
+                let dst = (ty * tw + tx) * 3;
+                out[dst] = (r / wsum).round().clamp(0.0, 255.0) as u8;
+                out[dst + 1] = (g / wsum).round().clamp(0.0, 255.0) as u8;
+                out[dst + 2] = (b / wsum).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Zero-mean normalized cross-correlation over two equal-length `u8` slices.
+pub fn zncc_u8(a: &[u8], b: &[u8]) -> f64 {
+    let n = a.len().min(b.len());
+    if n <= 1 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mut sa = 0.0;
+    let mut sb = 0.0;
+    let mut sqa = 0.0;
+    let mut sqb = 0.0;
+    let mut dot = 0.0;
+    for i in 0..n {
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        sa += x;
+        sb += y;
+        sqa += x * x;
+        sqb += y * y;
+        dot += x * y;
+    }
+    let num = dot - (sa * sb) / nf;
+    let va = (sqa - (sa * sa) / nf).max(0.0);
+    let vb = (sqb - (sb * sb) / nf).max(0.0);
+    let den = (va * vb).sqrt();
+    if den > 1e-6 { num / den } else { 0.0 }
 }
 
 #[cfg(test)]

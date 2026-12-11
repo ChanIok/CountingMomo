@@ -45,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::core::i18n::{self, Language};
-use crate::core::{AppState, Error, arg, error, with_detail};
-use crate::features::{app_update, catalog_update, result, scan, settings, window};
+use crate::core::{AppState, AppVersion, Error, arg, error, with_detail};
+use crate::features::{app_update, catalog, result, scan, settings, window};
 use crate::ui::backdrop;
 use crate::ui::button::{self, Action};
 use crate::ui::composition;
@@ -104,12 +104,12 @@ pub struct View {
     pub diagnostic: bool,
     pub copied: bool,
     pub game_running: bool,
-    pub catalog_status: scan::catalog::CatalogStatus,
+    pub catalog_status: catalog::CatalogStatus,
     pub catalog_checking: bool,
     pub catalog_status_note: String,
     pub catalog_action_label: String,
-    pub exe_update_required: Option<scan::catalog::ExeUpdateRequirement>,
-    pub app_update_available: Option<scan::catalog::AppVersion>,
+    pub exe_update_required: Option<catalog::ExeUpdateRequirement>,
+    pub app_update_available: Option<AppVersion>,
     pub app_update_checking: bool,
     pub app_updating: bool,
     pub app_update_percent: u8,
@@ -146,7 +146,7 @@ pub struct State {
     pub recording_stop_key: bool,
     pub stop_key_candidate: i32,
     pub last_auto_probe: Option<Instant>,
-    pub catalog_status: scan::catalog::CatalogStatus,
+    pub catalog_status: catalog::CatalogStatus,
 }
 
 impl Default for State {
@@ -183,7 +183,7 @@ impl Default for State {
             recording_stop_key: false,
             stop_key_candidate: 0,
             last_auto_probe: None,
-            catalog_status: scan::catalog::CatalogStatus::Missing,
+            catalog_status: catalog::CatalogStatus::Missing,
         }
     }
 }
@@ -321,16 +321,16 @@ fn build_view(state: &AppState) -> View {
     let stop_key_text = format!("F{stop_key}");
     let mode_outcome = res.get(scan.mode);
     let exe_update_required = match &mw.catalog_status {
-        scan::catalog::CatalogStatus::ExeTooOld(req) => Some(req.clone()),
+        catalog::CatalogStatus::ExeTooOld(req) => Some(req.clone()),
         _ => updater.pending_exe_update.clone(),
     };
     let catalog_action_label = if updater.checking {
         i18n::tr(state, "settings.catalog_checking")
     } else if matches!(
         mw.catalog_status,
-        scan::catalog::CatalogStatus::Missing
-            | scan::catalog::CatalogStatus::Invalid
-            | scan::catalog::CatalogStatus::CatalogTooOld { .. }
+        catalog::CatalogStatus::Missing
+            | catalog::CatalogStatus::Invalid
+            | catalog::CatalogStatus::CatalogTooOld { .. }
     ) {
         i18n::tr(state, "settings.catalog_download")
     } else {
@@ -346,28 +346,28 @@ fn build_view(state: &AppState) -> View {
         }
     } else {
         match &updater.feedback {
-            catalog_update::Feedback::UpToDate { game_version } if !game_version.is_empty() => {
+            catalog::update::Feedback::UpToDate { game_version } if !game_version.is_empty() => {
                 i18n::tr_with(state, "catalog.up_to_date", vec![arg(game_version)])
             }
-            catalog_update::Feedback::Updated { game_version } => {
+            catalog::update::Feedback::Updated { game_version } => {
                 i18n::tr_with(state, "catalog.updated_notice", vec![arg(game_version)])
             }
-            catalog_update::Feedback::Failed(_) => i18n::tr(state, "catalog.update_failed"),
+            catalog::update::Feedback::Failed(_) => i18n::tr(state, "catalog.update_failed"),
             _ => match &mw.catalog_status {
-                scan::catalog::CatalogStatus::Ready(meta) => i18n::tr_with(
+                catalog::CatalogStatus::Ready(meta) => i18n::tr_with(
                     state,
                     "catalog.ready",
                     vec![
                         arg(&meta.game_version),
-                        arg(scan::catalog::format_local_timestamp(meta.generated_at)),
+                        arg(catalog::format_local_timestamp(meta.generated_at)),
                     ],
                 ),
-                scan::catalog::CatalogStatus::Missing
-                | scan::catalog::CatalogStatus::Invalid
-                | scan::catalog::CatalogStatus::CatalogTooOld { .. } => {
+                catalog::CatalogStatus::Missing
+                | catalog::CatalogStatus::Invalid
+                | catalog::CatalogStatus::CatalogTooOld { .. } => {
                     i18n::tr(state, "catalog.missing")
                 }
-                scan::catalog::CatalogStatus::ExeTooOld(_) => String::new(),
+                catalog::CatalogStatus::ExeTooOld(_) => String::new(),
             },
         }
     };
@@ -594,7 +594,7 @@ fn command(state: &AppState, id: Action) {
             settings::toggle_debug_diagnostics(state);
         }
         Action::RefreshCatalog if !scan::running(state) && !app_update::is_updating(state) => {
-            catalog_update::start_force(state);
+            catalog::update::start_force(state);
         }
         Action::InstallAppUpdate if !scan::running(state) => {
             app_update::start_install(state);
@@ -864,7 +864,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 }
             } else if active && !state.main_window.borrow().closing {
                 refresh_catalog_status(state);
-                catalog_update::start_auto(state);
+                catalog::update::start_auto(state);
             }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
@@ -1087,7 +1087,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             LRESULT(0)
         }
         CATALOG_UPDATE => {
-            catalog_update::consume(state);
+            catalog::update::consume(state);
             LRESULT(0)
         }
         APP_UPDATE => {
@@ -1226,7 +1226,7 @@ unsafe extern "system" fn window_proc(
 }
 
 pub fn refresh_catalog_status(state: &AppState) {
-    let status = scan::catalog::inspect_metadata();
+    let status = catalog::inspect_metadata();
     let changed = {
         let mut mw = state.main_window.borrow_mut();
         if mw.catalog_status != status {
@@ -1237,7 +1237,7 @@ pub fn refresh_catalog_status(state: &AppState) {
         }
     };
     if changed {
-        state.catalog_update.borrow_mut().feedback = catalog_update::Feedback::None;
+        state.catalog_update.borrow_mut().feedback = catalog::update::Feedback::None;
         refresh(state);
     }
 }
@@ -1423,7 +1423,7 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     };
 
     let acrylic = backdrop::Acrylic::new(hwnd);
-    let catalog_status = scan::catalog::inspect_metadata();
+    let catalog_status = catalog::inspect_metadata();
     {
         let mut mw = state.main_window.borrow_mut();
         mw.acrylic = acrylic;
@@ -1767,14 +1767,14 @@ mod tests {
 
         // Verify the titlebar Update button is driven exclusively by app_update availability.
         state.main_window.borrow_mut().catalog_status =
-            scan::catalog::CatalogStatus::Ready(scan::catalog::CatalogMetadata {
+            catalog::CatalogStatus::Ready(catalog::CatalogMetadata {
                 game_version: "3.0.1".to_string(),
                 generated_at: 1_796_701_500,
                 ..Default::default()
             });
         state.catalog_update.borrow_mut().pending_exe_update =
-            Some(scan::catalog::ExeUpdateRequirement {
-                min_version: scan::catalog::AppVersion::new(0, 4, 0),
+            Some(catalog::ExeUpdateRequirement {
+                min_version: AppVersion::new(0, 4, 0),
                 game_version: "3.1.0".to_string(),
             });
         refresh(&state);
@@ -1782,7 +1782,7 @@ mod tests {
         unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert!(!state.main_window.borrow().graphics_failed);
 
-        state.app_update.borrow_mut().available = Some(scan::catalog::AppVersion::new(0, 4, 0));
+        state.app_update.borrow_mut().available = Some(AppVersion::new(0, 4, 0));
         refresh(&state);
         assert!(
             state.main_window.borrow().layout.title_update.right

@@ -6,7 +6,7 @@ use windows_numerics::Matrix3x2;
 
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg};
-use crate::features::scan::catalog::CatalogStatus;
+use crate::features::catalog::CatalogStatus;
 use crate::features::scan::{Phase, ScanMode, Stage};
 use crate::ui::button::{self, Accessory, Action, Glyph, Spec, Style, ThemeChoice};
 use crate::ui::composition;

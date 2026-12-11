@@ -1,22 +1,19 @@
+use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::Owned;
 
 use crate::core::Error;
-use crate::features::result::{Categories, ExportData};
-use crate::features::scan::capture::CaptureState;
-use crate::features::scan::catalog::ScanCatalog;
-use crate::features::scan::menu::MenuState;
-use crate::features::scan::pages::PagesState;
-use crate::features::scan::types::{CategorySummary, Outcome, Phase, Progress, ScanMode};
-use crate::features::window::{SavedWindow, Target};
-use crate::vision::BgrImage;
+use crate::features::scan::types::{Outcome, Phase, Progress, ScanMode};
+use crate::features::window::SavedWindow;
+use crate::ui::main_window;
 
 /// Thread-safe RAII wrapper for a Win32 kernel event handle.
 ///
@@ -67,82 +64,6 @@ impl Default for Request {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Resources {
-    pub target: Target,
-    pub frame_timeout: f64,
-}
-
-const MAX_TRACE_SNAPSHOTS: usize = 12;
-
-pub struct DiagnosticTrace {
-    pub started: Instant,
-    pub always_save: bool,
-    pub lines: Vec<String>,
-    pub sanity_issues: Vec<String>,
-    pub snapshots: Vec<(String, BgrImage)>,
-}
-
-impl Default for DiagnosticTrace {
-    fn default() -> Self {
-        Self {
-            started: Instant::now(),
-            always_save: false,
-            lines: Vec::new(),
-            sanity_issues: Vec::new(),
-            snapshots: Vec::new(),
-        }
-    }
-}
-
-impl DiagnosticTrace {
-    pub fn reset(&mut self, always_save: bool) {
-        self.started = Instant::now();
-        self.always_save = always_save;
-        self.lines.clear();
-        self.sanity_issues.clear();
-        self.snapshots.clear();
-    }
-
-    pub fn log(&mut self, msg: impl AsRef<str>) {
-        let dt = self.started.elapsed().as_secs_f64();
-        self.lines.push(format!("[+{dt:06.2}s] {}", msg.as_ref()));
-    }
-
-    pub fn issue(
-        &mut self,
-        msg: impl Into<String>,
-        frame: Option<&BgrImage>,
-        snap_name: Option<&str>,
-    ) {
-        let text = msg.into();
-        let dt = self.started.elapsed().as_secs_f64();
-        self.lines.push(format!("[+{dt:06.2}s] [SANITY] {text}"));
-        self.sanity_issues.push(text);
-        if let (Some(img), Some(name)) = (frame, snap_name)
-            && !img.is_empty()
-            && self.snapshots.len() < MAX_TRACE_SNAPSHOTS
-            && !self.snapshots.iter().any(|(n, _)| n == name)
-        {
-            self.snapshots.push((name.to_string(), img.clone()));
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct Session {
-    pub menu: MenuState,
-    pub pages: PagesState,
-    pub resources: Resources,
-    pub progress: Progress,
-    pub results: Categories,
-    pub export: ExportData,
-    pub summaries: Vec<CategorySummary>,
-    pub catalog: Option<ScanCatalog>,
-    pub last_frame: Option<BgrImage>,
-    pub trace: DiagnosticTrace,
-}
-
 #[derive(Default)]
 pub struct ScanChannel {
     pub latest: Progress,
@@ -159,6 +80,17 @@ pub struct ScanControl {
     pub hotkey_enabled: AtomicBool,
 }
 
+impl ScanControl {
+    pub fn post_update(&self) {
+        let raw = self.notify_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            let _ =
+                unsafe { PostMessageW(Some(hwnd), main_window::SCAN_UPDATE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
 impl Default for ScanControl {
     fn default() -> Self {
         Self {
@@ -170,15 +102,6 @@ impl Default for ScanControl {
             hotkey_enabled: AtomicBool::new(false),
         }
     }
-}
-
-/// Worker-thread-exclusive execution context.
-pub struct WorkerContext {
-    pub control: Arc<ScanControl>,
-    pub request: Request,
-    pub original_window: Option<SavedWindow>,
-    pub capture: CaptureState,
-    pub session: Session,
 }
 
 /// Per-tab persisted scan status so switching tabs preserves each mode's phase, message, and diagnostics.

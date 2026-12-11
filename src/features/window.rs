@@ -30,10 +30,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Owned};
 
 use crate::core::{Error, error, with_detail};
-use crate::features::scan::{BoxRect, ScanControl, control};
 
 pub const GAME_EXECUTABLE: &str = "X6Game-Win64-Shipping.exe";
 pub const MAX_WHEEL_NOTCHES: i32 = (i16::MAX as i32) / (WHEEL_DELTA as i32);
+
+/// Cooperative cancellation signal checked during blocking window and input operations.
+pub trait CancelSignal {
+    fn is_cancelled(&self) -> bool;
+    fn cancel(&self);
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Geometry {
@@ -277,14 +282,14 @@ pub fn geometry(hwnd: HWND) -> Result<Geometry, Error> {
 }
 
 pub fn prepare(
-    ctrl: &ScanControl,
+    ctrl: &impl CancelSignal,
     original: &mut Option<SavedWindow>,
     hwnd: HWND,
     width: i32,
     height: i32,
     timeout: f64,
 ) -> Result<Target, Error> {
-    if control::stop_requested(ctrl) {
+    if ctrl.is_cancelled() {
         return Err(error("scan.stopped"));
     }
 
@@ -326,7 +331,7 @@ pub fn prepare(
         let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
     }
     while unsafe { IsIconic(hwnd) }.as_bool() || unsafe { IsZoomed(hwnd) }.as_bool() {
-        if control::stop_requested(ctrl) {
+        if ctrl.is_cancelled() {
             return Err(error("scan.stopped"));
         }
         if Instant::now() >= deadline {
@@ -374,7 +379,7 @@ pub fn prepare(
 
     let mut since: Option<Instant> = None;
     while Instant::now() < deadline {
-        if control::stop_requested(ctrl) {
+        if ctrl.is_cancelled() {
             return Err(error("scan.stopped"));
         }
         let actual = geometry(hwnd)?;
@@ -413,8 +418,8 @@ pub fn prepare(
     ))
 }
 
-pub fn check(ctrl: &ScanControl, target: &Target, foreground: bool) -> Result<(), Error> {
-    if control::stop_requested(ctrl) {
+pub fn check(ctrl: &impl CancelSignal, target: &Target, foreground: bool) -> Result<(), Error> {
+    if ctrl.is_cancelled() {
         return Err(error("scan.stopped"));
     }
     let mut pid = 0u32;
@@ -433,13 +438,13 @@ pub fn check(ctrl: &ScanControl, target: &Target, foreground: bool) -> Result<()
         ));
     }
     if foreground && unsafe { GetForegroundWindow() } != target.hwnd {
-        control::request_stop(ctrl);
+        ctrl.cancel();
         return Err(error("scan.stopped"));
     }
     Ok(())
 }
 
-pub fn activate(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
+pub fn activate(ctrl: &impl CancelSignal, target: &Target) -> Result<(), Error> {
     check(ctrl, target, false)?;
     let _ = unsafe { SetForegroundWindow(target.hwnd) };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -504,7 +509,7 @@ fn pan_axis(current_origin: i32, point: i32, client_len: i32, work_lo: i32, work
     (work_mid - point).clamp(a.min(b), a.max(b))
 }
 
-fn move_origin(ctrl: &ScanControl, target: &Target, origin: POINT) -> Result<(), Error> {
+fn move_origin(ctrl: &impl CancelSignal, target: &Target, origin: POINT) -> Result<(), Error> {
     check(ctrl, target, true)?;
     if unsafe {
         SetWindowPos(
@@ -539,7 +544,7 @@ fn move_origin(ctrl: &ScanControl, target: &Target, origin: POINT) -> Result<(),
 }
 
 fn pan_to_point(
-    ctrl: &ScanControl,
+    ctrl: &impl CancelSignal,
     target: &Target,
     point: POINT,
     work: RECT,
@@ -609,7 +614,8 @@ fn outside_park_point(size: Geometry, work: RECT) -> Option<POINT> {
     None
 }
 
-pub fn scroll_point(target: &Target, bounds: &BoxRect) -> Result<POINT, Error> {
+/// Pick an unobstructed scroll point inside a half-open `[left, top, right, bottom]` client box.
+pub fn scroll_point(target: &Target, bounds: &[i32; 4]) -> Result<POINT, Error> {
     let size = geometry(target.hwnd)?;
     if bounds[0] < 0
         || bounds[1] < 0
@@ -678,7 +684,11 @@ pub fn is_point_accessible(target: &Target, point: POINT) -> bool {
     is_screen_point_accessible(target.hwnd, screen, work)
 }
 
-pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
+pub fn position_pointer(
+    ctrl: &impl CancelSignal,
+    target: &Target,
+    point: POINT,
+) -> Result<(), Error> {
     check(ctrl, target, true)?;
     let size = geometry(target.hwnd)?;
     if point.x < 0 || point.y < 0 || point.x >= target.width || point.y >= target.height {
@@ -705,7 +715,7 @@ pub fn position_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Re
 
 /// Move the cursor away from recently interacted UI without panning the window.
 /// Uses `point` when currently reachable; otherwise falls back to just outside the game window.
-pub fn park_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
+pub fn park_pointer(ctrl: &impl CancelSignal, target: &Target, point: POINT) -> Result<(), Error> {
     check(ctrl, target, true)?;
     let size = geometry(target.hwnd)?;
     let Ok(work) = primary_work_area() else {
@@ -728,7 +738,7 @@ pub fn park_pointer(ctrl: &ScanControl, target: &Target, point: POINT) -> Result
 }
 
 pub fn scroll(
-    ctrl: &ScanControl,
+    ctrl: &impl CancelSignal,
     target: &Target,
     point: POINT,
     notches: i32,
@@ -743,7 +753,7 @@ pub fn scroll(
     wheel(ctrl, target, notches)
 }
 
-pub fn wheel(ctrl: &ScanControl, target: &Target, notches: i32) -> Result<(), Error> {
+pub fn wheel(ctrl: &impl CancelSignal, target: &Target, notches: i32) -> Result<(), Error> {
     if notches == 0 || !(-MAX_WHEEL_NOTCHES..=MAX_WHEEL_NOTCHES).contains(&notches) {
         return Err(with_detail(
             error("error.unexpected"),
@@ -769,7 +779,7 @@ pub fn wheel(ctrl: &ScanControl, target: &Target, notches: i32) -> Result<(), Er
 }
 
 pub fn scroll_with_hover(
-    ctrl: &ScanControl,
+    ctrl: &impl CancelSignal,
     target: &Target,
     point: POINT,
     notches: i32,
@@ -788,7 +798,7 @@ pub fn scroll_with_hover(
     park_pointer(ctrl, target, park)
 }
 
-pub fn click(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
+pub fn click(ctrl: &impl CancelSignal, target: &Target) -> Result<(), Error> {
     check(ctrl, target, true)?;
     let down = INPUT {
         r#type: INPUT_MOUSE,
@@ -819,7 +829,7 @@ pub fn click(ctrl: &ScanControl, target: &Target) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn click_at(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(), Error> {
+pub fn click_at(ctrl: &impl CancelSignal, target: &Target, point: POINT) -> Result<(), Error> {
     position_pointer(ctrl, target, point)?;
     // Wait for button hover state to settle before clicking.
     thread::sleep(Duration::from_millis(140));
@@ -830,7 +840,7 @@ pub fn click_at(ctrl: &ScanControl, target: &Target, point: POINT) -> Result<(),
 }
 
 pub fn click_and_park(
-    ctrl: &ScanControl,
+    ctrl: &impl CancelSignal,
     target: &Target,
     point: POINT,
     park: POINT,
@@ -839,7 +849,7 @@ pub fn click_and_park(
     park_pointer(ctrl, target, park)
 }
 
-pub fn press_key(ctrl: &ScanControl, target: &Target, vk: u16) -> Result<(), Error> {
+pub fn press_key(ctrl: &impl CancelSignal, target: &Target, vk: u16) -> Result<(), Error> {
     check(ctrl, target, true)?;
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
     let down = INPUT {

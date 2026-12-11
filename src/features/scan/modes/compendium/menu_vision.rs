@@ -1,17 +1,52 @@
-use crate::features::scan::layout;
-use crate::features::scan::menu::constants::{
-    ACCESSORIES_VIEWPORT_HEIGHT, CHILD_HALF_SIZE, CHILD_LIST_PROBE_HEIGHT, CHILD_MIN_HEIGHT,
-    CHILD_ROW_STEP, CHILD_SEARCH_X, CHILD_TOP_OFFSET, EXPANDED_MAKEUP_MIDPOINT,
-    EXPANDED_MAKEUP_OFFSET, LAYOUT_ANCHOR_TOLERANCE, LAYOUT_PROBE_RADIUS, MENU_RECT,
-    NEXT_PARENT_BOTTOM_INSET, OUTER_SCROLL_POINT, ROOT_HALF_SIZE, ROOT_IDS, ROOT_OFFSETS,
-    ROOT_ROW_COUNT, SELECTION_BAND_HALF, SELECTION_CONTRAST_RADIUS, SELECTION_CORNER_INSET,
-};
-use crate::features::scan::menu::{Catalog, Group, Icon, Match, RootLayout};
+use crate::features::scan::modes::compendium::layout;
+use crate::features::scan::modes::compendium::menu::{Catalog, Group, Icon, Match, RootLayout};
 use crate::features::scan::types::BoxRect;
 use crate::vision::ops::{
     gaussian_blur_f32, match_template_ccoeff_normed_f32, subtract_clamp_zero,
 };
 use crate::vision::{BgrImage, FloatImage, Point, Rect};
+
+pub(super) const ROOT_ROW_COUNT: usize = 10;
+
+pub(super) const MENU_RECT: BoxRect = [120, 57, 186, 485];
+pub(super) const OUTER_SCROLL_POINT: [i32; 2] = [153, 84];
+
+pub(super) const CHILD_ROW_STEP: i32 = 45;
+const CHILD_SEARCH_X: [i32; 2] = [125, 181];
+const CHILD_TOP_OFFSET: i32 = 29;
+const CHILD_MIN_HEIGHT: i32 = 200;
+const NEXT_PARENT_BOTTOM_INSET: i32 = 25;
+
+pub(super) const ROOT_HALF_SIZE: i32 = 27;
+pub(super) const CHILD_HALF_SIZE: i32 = 21;
+const SELECTION_CORNER_INSET: i32 = 8;
+const SELECTION_BAND_HALF: i32 = 5;
+const SELECTION_CONTRAST_RADIUS: i32 = 3;
+
+const ROOT_OFFSETS: [i32; ROOT_ROW_COUNT] = [-55, 0, 55, 110, 165, 220, 276, 332, 391, 447];
+const ROOT_IDS: [&str; ROOT_ROW_COUNT] = [
+    "",
+    "hair",
+    "dresses",
+    "outerwear",
+    "tops",
+    "bottoms",
+    "socks",
+    "shoes",
+    "accessories",
+    "makeup",
+];
+const EXPANDED_MAKEUP_OFFSET: i32 = 693;
+const ACCESSORIES_VIEWPORT_HEIGHT: i32 = EXPANDED_MAKEUP_OFFSET - ROOT_OFFSETS[8];
+const EXPANDED_MAKEUP_MIDPOINT: i32 =
+    (ROOT_OFFSETS[ROOT_ROW_COUNT - 1] + EXPANDED_MAKEUP_OFFSET) / 2;
+
+pub(super) const LAYOUT_ANCHOR_TOLERANCE: i32 = 2;
+const LAYOUT_PROBE_RADIUS: i32 = 3;
+
+const CHILD_LIST_PROBE_HEIGHT: i32 = CHILD_ROW_STEP + 2 * CHILD_HALF_SIZE + LAYOUT_PROBE_RADIUS;
+pub(super) const ROOT_LAYOUT_MIN_Y: i32 =
+    MENU_RECT[1] + ROOT_HALF_SIZE + SELECTION_BAND_HALF + LAYOUT_PROBE_RADIUS;
 
 const MATCH_THRESHOLD: f64 = 0.8;
 const MATCH_MARGIN: f64 = 0.05;
