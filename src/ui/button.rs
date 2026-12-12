@@ -24,6 +24,7 @@ use crate::ui::theme::{self, Palette, radius};
 // 版权归 Lucide Icons and Contributors；arrow-left 与 external-link 源自 Feather，MIT 许可，
 // 版权归 Cole Bemis。许可全文见 https://github.com/lucide-icons/lucide/blob/main/LICENSE。
 const SETTINGS_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/settings.svg");
+const PIN_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/pin.svg");
 const BACK_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/arrow-left.svg");
 const EXTERNAL_ICON: &[u8] = include_bytes!("../../resources/ui/lucide/external-link.svg");
 
@@ -67,6 +68,7 @@ pub enum Action {
     RefreshCatalog,
     InstallAppUpdate,
     CheckAppUpdate,
+    ToggleAlwaysOnTop,
     Minimize,
     Close,
     SelectMode(ScanMode),
@@ -89,6 +91,7 @@ pub enum Style {
 pub enum Glyph {
     #[default]
     None,
+    Pin,
     Settings,
     Minimize,
     Close,
@@ -529,7 +532,15 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
             colors.pressed,
             colors.warn_fg,
         ),
+        Style::Ghost if spec.selected && spec.enabled && colors.high_contrast => {
+            (colors.accent, transparent, transparent, colors.accent_text)
+        }
         Style::Ghost => {
+            let background = if spec.selected && spec.enabled {
+                colors.pressed
+            } else {
+                transparent
+            };
             let h = if spec.on_canvas {
                 colors.hover_canvas
             } else {
@@ -542,7 +553,7 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
             } else {
                 colors.text
             };
-            (transparent, h, colors.pressed, fg)
+            (background, h, colors.pressed, fg)
         }
     };
 
@@ -650,10 +661,15 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                 Glyph::Minimize => {
                     drawing::minimize_glyph(target, bounds, foreground, px);
                 }
-                Glyph::Settings => {
+                Glyph::Pin | Glyph::Settings => {
+                    let icon = if spec.glyph == Glyph::Pin {
+                        PIN_ICON
+                    } else {
+                        SETTINGS_ICON
+                    };
                     svg_result = drawing::lucide_glyph(
                         target,
-                        SETTINGS_ICON,
+                        icon,
                         point_f(width * 0.5, height * 0.5),
                         16.0,
                         foreground,

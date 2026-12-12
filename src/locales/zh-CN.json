@@ -83,6 +83,7 @@
   "error.scan.sanity_warning_many": "{0}、{1}等 {2} 个分类有 {3} 项未确认",
   "error.scan.sanity_warning_one": "{0} 有 {1} 项未确认",
   "error.scan.sanity_warning_two": "{0}、{1} 有 {2} 项未确认",
+  "error.settings.always_on_top": "无法更改窗口置顶状态。",
   "error.settings.invalid": "设置文件无效，已使用默认设置。",
   "error.storage.write_failed": "无法写入文件，请检查写入权限或将程序移至「文档」目录。",
   "error.system.unsupported": "需要 Windows 10 2004 或更高版本。",

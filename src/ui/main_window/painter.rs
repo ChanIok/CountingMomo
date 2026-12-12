@@ -177,7 +177,6 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
         }
     };
 
-    // Titlebar controls (conditional Update -> Settings -> Minimize -> Close).
     if layout.title_update.right > layout.title_update.left {
         push(Spec {
             action: Action::InstallAppUpdate,
@@ -193,6 +192,21 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
             ..Default::default()
         });
     }
+
+    push(Spec {
+        action: Action::ToggleAlwaysOnTop,
+        bounds: layout.title_pin,
+        clip: full_clip,
+        style: Style::Ghost,
+        glyph: Glyph::Pin,
+        align: Alignment::Center,
+        on_canvas: true,
+        enabled: true,
+        selected: view.always_on_top,
+        focused: view.focused == Action::ToggleAlwaysOnTop,
+        subtle_text: true,
+        ..Default::default()
+    });
 
     push(Spec {
         action: Action::Settings,

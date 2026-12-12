@@ -83,6 +83,7 @@
   "error.scan.sanity_warning_many": "{3} unresolved across {2} categories ({0}, {1}, …)",
   "error.scan.sanity_warning_one": "{1} unresolved in {0}",
   "error.scan.sanity_warning_two": "{2} unresolved in {0}, {1}",
+  "error.settings.always_on_top": "Could not change the Always on Top setting.",
   "error.settings.invalid": "Invalid settings file; defaults are in use.",
   "error.storage.write_failed": "Cannot write to the folder. Check write permissions or move the app to Documents.",
   "error.system.unsupported": "Windows 10 version 2004 or later is required.",

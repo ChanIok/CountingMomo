@@ -27,6 +27,7 @@ pub struct Layout {
     pub brand_icon: D2D_RECT_F,
     pub brand_title: D2D_RECT_F,
     pub title_update: D2D_RECT_F,
+    pub title_pin: D2D_RECT_F,
     pub title_settings: D2D_RECT_F,
     pub title_minimize: D2D_RECT_F,
     pub title_close: D2D_RECT_F,
@@ -94,6 +95,7 @@ impl Layout {
                 && y < r.bottom
         };
         hit(self.title_update)
+            || hit(self.title_pin)
             || hit(self.title_settings)
             || hit(self.title_minimize)
             || hit(self.title_close)
@@ -144,7 +146,11 @@ fn measure_titlebar(
     let set_r = min_l - 6.0;
     let set_l = set_r - 28.0;
     layout.title_settings = rect_f(set_l, 6.0, set_r, 34.0);
-    let mut left_edge = set_l;
+
+    let pin_r = set_l - 2.0;
+    let pin_l = pin_r - 28.0;
+    layout.title_pin = rect_f(pin_l, 6.0, pin_r, 34.0);
+    let mut left_edge = pin_l;
 
     if show_title_update(view) {
         let min_w: f32 = if chinese { 48.0 } else { 58.0 };

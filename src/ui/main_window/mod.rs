@@ -28,19 +28,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CREATESTRUCTW, CW_USEDEFAULT, ChangeWindowMessageFilterEx,
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HTCAPTION, HTCLIENT, IDC_ARROW, IsIconic, IsWindow, KillTimer,
-    LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MINMAXINFO, MSGFLT_ALLOW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SIZE_MINIMIZED,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, WA_INACTIVE, WHEEL_DELTA, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED,
-    WM_ENTERMENULOOP, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IsIconic, IsWindow, KillTimer, LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MINMAXINFO,
+    MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SIZE_MINIMIZED, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WHEEL_DELTA,
+    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENTERMENULOOP, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -93,6 +93,7 @@ pub struct View {
     pub stop_key_value: String,
     pub recording_stop_key: bool,
     pub debug_diagnostics: bool,
+    pub always_on_top: bool,
     pub hotkey_available: bool,
     pub focused: Action,
     pub summary_count: i32,
@@ -435,6 +436,7 @@ fn build_view(state: &AppState) -> View {
         },
         recording_stop_key: mw.recording_stop_key,
         debug_diagnostics: settings.values.debug_diagnostics,
+        always_on_top: settings.values.always_on_top,
         hotkey_available: scan.hotkey_available,
         focused: mw.focused,
         summary_count: 0,
@@ -515,6 +517,37 @@ fn command(state: &AppState, id: Action) {
     }
 
     match id {
+        Action::ToggleAlwaysOnTop => {
+            let hwnd = state.main_window.borrow().hwnd;
+            let enabled = !state.settings.borrow().values.always_on_top;
+            let order = if enabled {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            if let Err(err) = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(order),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            } {
+                notify(
+                    state,
+                    with_detail(
+                        error("error.settings.always_on_top"),
+                        format!("SetWindowPos: {err}"),
+                    ),
+                );
+                return;
+            }
+            state.settings.borrow_mut().values.always_on_top = enabled;
+            settings::save(state);
+        }
         Action::Minimize => {
             let hwnd = state.main_window.borrow().hwnd;
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
@@ -1376,9 +1409,13 @@ pub fn create(state: &AppState) -> Result<(), Error> {
     }
 
     let title = to_wide(&i18n::tr(state, "app.name"));
+    let mut ex_style = WS_EX_NOREDIRECTIONBITMAP;
+    if state.settings.borrow().values.always_on_top {
+        ex_style |= WS_EX_TOPMOST;
+    }
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP,
+            ex_style,
             CLASS_NAME,
             PCWSTR(title.as_ptr()),
             FIXED_WINDOW_STYLE,
@@ -1542,7 +1579,7 @@ mod tests {
     use crate::ui::button::ThemeChoice;
     use crate::utils::apartment::Apartment;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SW_SHOWNOACTIVATE, SendMessageW, WindowFromPoint,
+        GWL_EXSTYLE, GetWindowRect, SW_SHOWNOACTIVATE, SendMessageW, WindowFromPoint,
     };
 
     fn pack_point(x: i32, y: i32) -> LPARAM {
@@ -1562,6 +1599,26 @@ mod tests {
         // The fallback destructor must release both composition targets before leaving the STA.
         drop(state);
         assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    }
+
+    #[test]
+    fn always_on_top_restores_and_toggles_window_style() {
+        let _apartment = Apartment::init_sta().expect("WinRT STA init");
+        let state = Box::new(AppState::default());
+        state.settings.borrow_mut().values.always_on_top = true;
+        theme::initialize(&state).expect("theme init");
+        composition::initialize(&state).expect("comp init");
+        create(&state).expect("main window create");
+        let hwnd = state.main_window.borrow().hwnd;
+        let topmost =
+            || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
+        assert!(topmost());
+        for expected in [false, true] {
+            command(&state, Action::ToggleAlwaysOnTop);
+            assert_eq!(topmost(), expected);
+            assert_eq!(state.settings.borrow().values.always_on_top, expected);
+            assert_eq!(state.main_window.borrow().view.always_on_top, expected);
+        }
     }
 
     #[test]

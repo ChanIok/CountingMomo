@@ -37,6 +37,8 @@ pub struct Settings {
     pub stop_key: i32,
     #[serde(default)]
     pub debug_diagnostics: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
     #[serde(default = "default_mode")]
     pub mode: String,
 }
@@ -48,6 +50,7 @@ impl Default for Settings {
             language: None,
             stop_key: 10,
             debug_diagnostics: false,
+            always_on_top: false,
             mode: default_mode(),
         }
     }
@@ -275,6 +278,7 @@ mod tests {
         assert_eq!(parsed.language, None);
         assert_eq!(parsed.stop_key, 10);
         assert!(!parsed.debug_diagnostics);
+        assert!(!parsed.always_on_top);
         assert_eq!(parsed.mode, "compendium");
 
         let parsed2: Settings = serde_json::from_str(
@@ -285,5 +289,19 @@ mod tests {
         assert_eq!(parsed2.stop_key, 5);
         assert!(parsed2.debug_diagnostics);
         assert_eq!(parsed2.mode, "rejuvenate");
+    }
+
+    #[test]
+    fn always_on_top_round_trips() {
+        let settings = Settings {
+            always_on_top: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(
+            serde_json::from_str::<Settings>(&json)
+                .unwrap()
+                .always_on_top
+        );
     }
 }
