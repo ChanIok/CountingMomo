@@ -397,6 +397,8 @@ const EXTERNAL_ICON_SIZE: f32 = 14.0;
 const EXTERNAL_LINK_GAP: f32 = 6.0;
 const EXTERNAL_LINK_PAD: f32 = 8.0;
 const TEXT_BUTTON_PAD: f32 = 10.0;
+const CHEVRON_ICON_WIDTH: f32 = 6.0;
+const CHEVRON_GAP: f32 = 4.0;
 
 fn label_font_size(style: Style) -> f32 {
     match style {
@@ -410,6 +412,10 @@ fn label_font_size(style: Style) -> f32 {
 pub fn text_button_width(app: &AppState, label: &str, style: Style) -> f32 {
     drawing::single_line_width(app, label, label_font_size(style)).unwrap_or_default()
         + 2.0 * TEXT_BUTTON_PAD
+}
+
+pub fn chevron_button_width(app: &AppState, label: &str, style: Style) -> f32 {
+    text_button_width(app, label, style) + CHEVRON_GAP + CHEVRON_ICON_WIDTH
 }
 
 fn external_font_size(style: Style) -> f32 {
@@ -725,27 +731,25 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                     );
                 }
                 Glyph::Chevron => {
-                    const FONT_SIZE: f32 = 12.0;
-                    const ICON_WIDTH: f32 = 6.0;
-                    const GAP: f32 = 4.0;
+                    let font_size = label_font_size(spec.style);
                     let label_w =
-                        drawing::single_line_width(app, &spec.label, FONT_SIZE).unwrap_or_default();
-                    let text_l = (width - label_w - GAP - ICON_WIDTH) * 0.5;
+                        drawing::single_line_width(app, &spec.label, font_size).unwrap_or_default();
+                    let text_l = (width - label_w - CHEVRON_GAP - CHEVRON_ICON_WIDTH) * 0.5;
                     let text_r = text_l + label_w;
-                    let icon_l = text_r + GAP;
+                    let icon_l = text_r + CHEVRON_GAP;
                     drawing::text_single_line(
                         app,
                         target,
                         &spec.label,
                         rect_f(text_l, 0.0, text_r, height),
-                        FONT_SIZE,
+                        font_size,
                         foreground,
                         Alignment::Leading,
                         DEFAULT_FONT,
                     );
                     drawing::chevron_glyph(
                         target,
-                        rect_f(icon_l, 0.0, icon_l + ICON_WIDTH, height),
+                        rect_f(icon_l, 0.0, icon_l + CHEVRON_ICON_WIDTH, height),
                         foreground,
                         px,
                     );
