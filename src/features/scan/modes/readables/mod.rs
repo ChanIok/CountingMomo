@@ -13,9 +13,9 @@ use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::context::{FRAME_TIMEOUT, STABLE_SECONDS, ScanContext, ScanInterrupt};
 use crate::features::scan::modes::readables::grid::scan_readables_grid;
 use crate::features::scan::modes::readables::layout::{
-    CHANNEL_TOLERANCE, COL_XS, COMPARISON_RECT, FIRST_ROW_Y, MAX_DIFF_FRACTION, PARK_X, PARK_Y,
-    READABLES_TAB_CLICK, READABLES_TAB_INDEX, REF_HEIGHT, REF_WIDTH, SCROLLED_MIN_ROW_TOP,
-    SORT_BTN_CLICK, TILE_VIEW_LEFT, TILE_VIEW_RIGHT, UNMASKED_VIEW_BOTTOM,
+    CAPTURE_HEIGHT, CAPTURE_WIDTH, CHANNEL_TOLERANCE, COL_XS, COMPARISON_RECT, FIRST_ROW_Y,
+    MAX_DIFF_FRACTION, PARK_X, PARK_Y, READABLES_TAB_CLICK, READABLES_TAB_INDEX,
+    SCROLLED_MIN_ROW_TOP, SORT_BTN_CLICK, TILE_VIEW_LEFT, TILE_VIEW_RIGHT, UNMASKED_VIEW_BOTTOM,
 };
 use crate::features::scan::modes::readables::vision::{
     HeaderLangCandidates, TileOwnership, classify_tile, detect_active_left_tab,
@@ -32,7 +32,7 @@ const SEARCH_HEADER_MIN_SCORE: f64 = 0.65;
 const HEADER_ANCHOR_DIRECT_MIN: f32 = 0.55;
 const HEADER_ANCHOR_ACTIVE_MIN: f32 = 0.42;
 
-/// Wait for the diagonal tile-grid reveal wave across the full `1920x7680` viewport (`~43` rows)
+/// Wait for the diagonal tile-grid reveal wave across the visible rows
 /// to finish after switching tabs or toggling sort order, without fixed padding on fast/short grids.
 fn wait_for_grid_wave_settle(
     ctx: &mut ScanContext,
@@ -44,9 +44,9 @@ fn wait_for_grid_wave_settle(
     let mut frame = ctx.settled_frame_after(after_action, 4.2, true, true, timeout_detail)?;
     let lower_rect = [
         TILE_VIEW_LEFT,
-        4200.0,
+        ui.design_h * 0.55,
         TILE_VIEW_RIGHT - TILE_VIEW_LEFT,
-        UNMASKED_VIEW_BOTTOM - 4200.0,
+        UNMASKED_VIEW_BOTTOM - ui.design_h * 0.55,
     ];
     let deadline = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < deadline {
@@ -75,9 +75,9 @@ fn ensure_readables_tab(
     search_tpl: &FloatImage,
     mut frame: Frame,
 ) -> Result<(Frame, HeaderLangCandidates), Error> {
-    let search_score = search_header_score(&frame.bgr, search_tpl);
-    let mut header_lang = detect_header_language_candidates(&frame.bgr, catalog);
-    let mut active_tab = detect_active_left_tab(&frame.bgr);
+    let search_score = search_header_score(&frame.bgr, ui, search_tpl);
+    let mut header_lang = detect_header_language_candidates(&frame.bgr, ui, catalog);
+    let mut active_tab = detect_active_left_tab(&frame.bgr, ui);
 
     ctx.trace.log(format!(
         "readables entry check: search={search_score:.3} tab={active_tab:?} anchor={:?} raw_anchor={:?}",
@@ -113,8 +113,8 @@ fn ensure_readables_tab(
         window::click_and_park(&*ctx.control, &target, tab_pt, park_pt)?;
         frame = wait_for_grid_wave_settle(ctx, ui, after_click, "readables tab_switch_timeout")?;
 
-        active_tab = detect_active_left_tab(&frame.bgr);
-        header_lang = detect_header_language_candidates(&frame.bgr, catalog);
+        active_tab = detect_active_left_tab(&frame.bgr, ui);
+        header_lang = detect_header_language_candidates(&frame.bgr, ui, catalog);
         ctx.trace.log(format!(
             "readables tab switch attempt={attempt}: tab={active_tab:?} anchor={:?}",
             header_lang.candidates
@@ -204,7 +204,7 @@ fn ensure_collected_first_sort(
         return Ok(frame);
     }
 
-    let first_tile = classify_tile(&frame.bgr, COL_XS[0], FIRST_ROW_Y);
+    let first_tile = classify_tile(&frame.bgr, ui, COL_XS[0], FIRST_ROW_Y);
     if !matches!(first_tile, TileOwnership::Uncollected) {
         return Ok(frame);
     }
@@ -216,7 +216,7 @@ fn ensure_collected_first_sort(
     window::click_and_park(&*ctx.control, &target, sort_pt, park_pt)?;
     frame = wait_for_grid_wave_settle(ctx, ui, after_click, "readables sort_toggle_timeout")?;
 
-    let after_tile = classify_tile(&frame.bgr, COL_XS[0], FIRST_ROW_Y);
+    let after_tile = classify_tile(&frame.bgr, ui, COL_XS[0], FIRST_ROW_Y);
     ctx.trace.log(format!(
         "readables sort toggle: expected_owned={expected_owned:?} tile0 {first_tile:?} -> {after_tile:?}"
     ));
@@ -263,9 +263,10 @@ fn build_province_summaries(
 }
 
 pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
+    let started = Instant::now();
     let catalog = ctx.load_catalog()?;
     let search_tpl = ctx.must(load_search_template())?;
-    let target = ctx.prepare_window(REF_WIDTH, REF_HEIGHT)?;
+    let target = ctx.prepare_window(CAPTURE_WIDTH, CAPTURE_HEIGHT)?;
     let ui = UiTransform::new(target.width, target.height);
 
     ctx.progress.planned_categories = 1;
@@ -282,7 +283,7 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
     ctx.start_capture(capture::Settings {
         width: target.width,
         height: target.height,
-        comparison_rect: COMPARISON_RECT,
+        comparison_rect: COMPARISON_RECT.map(|v| (v as f64 * ui.scale).round() as i32),
         stable_seconds: STABLE_SECONDS,
         channel_tolerance: CHANNEL_TOLERANCE,
         max_diff_fraction: MAX_DIFF_FRACTION,
@@ -302,7 +303,7 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
     let reset = reset_grid_to_top(ctx, &ui, &catalog, tab_frame);
     let frame = ctx.must(reset)?;
 
-    let parsed_counts = parse_header_counts(&frame.bgr, &catalog, header_lang.top_lang());
+    let parsed_counts = parse_header_counts(&frame.bgr, &ui, &catalog, header_lang.top_lang());
     let expected_owned = parsed_counts.map(|(owned, _)| owned);
     ctx.trace.log(format!(
         "readables header: lang_candidates={:?} counts={parsed_counts:?}",
@@ -316,7 +317,7 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
     ctx.progress.category_count = 0;
     ctx.set_stage(Stage::Collecting);
 
-    let first_tile = classify_tile(&frame.bgr, COL_XS[0], FIRST_ROW_Y);
+    let first_tile = classify_tile(&frame.bgr, &ui, COL_XS[0], FIRST_ROW_Y);
     let owned_book_indices = if expected_owned == Some(0)
         && !matches!(first_tile, TileOwnership::Collected)
     {
@@ -362,7 +363,8 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
     ctx.progress.accepted_count = editions.len() as i32;
 
     ctx.trace.log(format!(
-        "readables finished: owned={} expected={expected_owned:?} provinces={} issues={}",
+        "readables finished: total_ms={} owned={} expected={expected_owned:?} provinces={} issues={}",
+        started.elapsed().as_millis(),
         editions.len(),
         ctx.summaries.len(),
         ctx.trace.sanity_issues.len(),

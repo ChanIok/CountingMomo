@@ -103,6 +103,7 @@ fn required_uncollected_stop_run(
 /// low-contrast tile before `expected_owned`.
 fn capture_page_tiles(
     ctx: &mut ScanContext,
+    ui: &UiTransform,
     frame: &mut Frame,
     catalog: &ScanCatalog,
     row_ys: &[f64],
@@ -129,7 +130,7 @@ fn capture_page_tiles(
 
         for (col, &cx) in COL_XS.iter().enumerate() {
             let total_so_far = observed_before_page + page_collected;
-            let mut state = classify_tile(&frame.bgr, cx, ry);
+            let mut state = classify_tile(&frame.bgr, ui, cx, ry);
 
             // Re-capture once before accepting a borderline tile or stopping early before expected_owned.
             let confirm_uncollected = matches!(state, TileOwnership::Uncollected)
@@ -140,7 +141,7 @@ fn capture_page_tiles(
             {
                 *frame = fresh;
                 confirmed_frame = true;
-                state = classify_tile(&frame.bgr, cx, ry);
+                state = classify_tile(&frame.bgr, ui, cx, ry);
             }
 
             let is_collected = match state {
@@ -185,13 +186,13 @@ fn capture_page_tiles(
                     ctx.trace.log(format!(
                         "  readables rescued interior dark tile y={s_ry:.0} c={s_col} before confirmed collected tile"
                     ));
-                    let inks = extract_tile_inks(&frame.bgr, catalog, s_cx, s_ry);
+                    let inks = extract_tile_inks(&frame.bgr, ui, catalog, s_cx, s_ry);
                     rows[s_row].tiles.push(CapturedTile { col: s_col, inks });
                     page_collected += 1;
                 }
             }
 
-            let inks = extract_tile_inks(&frame.bgr, catalog, cx, ry);
+            let inks = extract_tile_inks(&frame.bgr, ui, catalog, cx, ry);
             rows[row_idx].tiles.push(CapturedTile { col, inks });
             page_collected += 1;
         }
@@ -529,7 +530,7 @@ fn resolve_readables_global(
     }
 }
 
-const INITIAL_SCROLL_NOTCHES: i32 = 110;
+const INITIAL_SCROLL_NOTCHES: i32 = 40;
 const KEEP_OVERLAP_ROWS: usize = 3;
 
 /// Compute the integer row advance from the current page's first inspected row (`prev_first_y`)
@@ -538,10 +539,10 @@ const KEEP_OVERLAP_ROWS: usize = 3;
 fn compute_row_advance(
     prev_first_y: f64,
     next_first_y: f64,
-    disp_px: f64,
+    disp_design: f64,
     phase_corr: f64,
 ) -> usize {
-    ((next_first_y - prev_first_y + disp_px - phase_corr) / ROW_STEP)
+    ((next_first_y - prev_first_y + disp_design - phase_corr) / ROW_STEP)
         .round()
         .max(0.0) as usize
 }
@@ -554,7 +555,6 @@ pub(super) fn scan_readables_grid(
     lang_candidates: &[(usize, f32)],
     expected_owned: Option<usize>,
 ) -> Result<GridScanOutput, Error> {
-    let target = ctx.target;
     let key = "readables";
     let park_pt = ui.point(PARK_X, PARK_Y);
     let grid_rect = [
@@ -564,13 +564,9 @@ pub(super) fn scan_readables_grid(
         TILE_VIEW_BOTTOM - TILE_VIEW_TOP,
     ];
     // Keep fallback scroll points inside the top visible monitor band to avoid window panning.
-    let fallback_scroll_bounds: [i32; 4] = [
-        318,
-        260,
-        1818i32.min(target.width - 8),
-        920i32.min(target.height - 40),
-    ];
-    let row_step_px = ROW_STEP.round() as i32;
+    let px = |v: f64| (v * ui.scale).round() as i32;
+    let fallback_scroll_bounds = [px(318.0), px(260.0), px(1818.0), px(920.0)];
+    let row_step_px = px(ROW_STEP);
 
     let mut observed: Vec<ObservedTile> = Vec::new();
     let mut obs_index: HashMap<(usize, usize), usize> = HashMap::new();
@@ -614,6 +610,7 @@ pub(super) fn scan_readables_grid(
             saw_empty,
         } = capture_page_tiles(
             ctx,
+            ui,
             &mut prev_frame,
             catalog,
             &row_ys,
@@ -623,7 +620,7 @@ pub(super) fn scan_readables_grid(
 
         if scroll_idx == 0 && captured_rows.iter().any(|r| !r.tiles.is_empty()) {
             let profile_ys: Vec<f64> = captured_rows.iter().map(|r| r.ry).collect();
-            ref_profile = sample_row_border_profile(&prev_frame.bgr, &profile_ys);
+            ref_profile = sample_row_border_profile(&prev_frame.bgr, ui, &profile_ys);
         }
 
         let scored_rows = if scroll_idx == 0 {
@@ -778,10 +775,10 @@ pub(super) fn scan_readables_grid(
         let readable_rows = row_ys.len();
         let max_safe_scroll = (strip_y - (SCROLLED_MIN_ROW_TOP + 20.0)).max(ROW_STEP);
         let notches = if pixels_per_notch > 0.0 {
-            let target_px = (((readable_rows.saturating_sub(KEEP_OVERLAP_ROWS)).max(1) as f64)
+            let target_design = (((readable_rows.saturating_sub(KEEP_OVERLAP_ROWS)).max(1) as f64)
                 * ROW_STEP)
                 .min(max_safe_scroll);
-            (target_px / pixels_per_notch)
+            (ui.py(target_design) / pixels_per_notch)
                 .floor()
                 .clamp(1.0, window::MAX_WHEEL_NOTCHES as f64) as i32
         } else {
@@ -789,13 +786,13 @@ pub(super) fn scan_readables_grid(
         };
 
         let strip = ShiftStrip {
-            x: (TILE_VIEW_LEFT + 18.0).round() as i32,
-            y: strip_y.round() as i32,
-            w: (TILE_VIEW_RIGHT - TILE_VIEW_LEFT - 36.0).round() as i32,
-            h: strip_h.round() as i32,
-            min_y: SCROLLED_MIN_ROW_TOP.round() as i32,
-            fb_y: (*row_ys.last().unwrap() + 20.0).round() as i32,
-            fb_h: 130,
+            x: px(TILE_VIEW_LEFT + 18.0),
+            y: px(strip_y),
+            w: px(TILE_VIEW_RIGHT - TILE_VIEW_LEFT - 36.0),
+            h: px(strip_h),
+            min_y: px(SCROLLED_MIN_ROW_TOP),
+            fb_y: px(*row_ys.last().unwrap() + 20.0),
+            fb_h: px(130.0),
             row_step_px,
         };
 
@@ -859,7 +856,8 @@ pub(super) fn scan_readables_grid(
             }
         }
 
-        let mut next_phase = phase - mv.disp_px;
+        let disp_design = mv.disp_px / ui.scale;
+        let mut next_phase = phase - disp_design;
         let lock_rows = visible_row_ys(
             next_phase,
             SCROLLED_MIN_ROW_TOP,
@@ -867,11 +865,11 @@ pub(super) fn scan_readables_grid(
             READABLE_CARD_H,
             UNMASKED_VIEW_BOTTOM,
         );
-        let phase_corr = refine_readable_phase(&mv.frame.bgr, &lock_rows, &ref_profile);
+        let phase_corr = refine_readable_phase(&mv.frame.bgr, ui, &lock_rows, &ref_profile);
         next_phase += phase_corr;
 
         let next_first_y = first_row_y(next_phase, SCROLLED_MIN_ROW_TOP, ROW_STEP);
-        let advance = compute_row_advance(prev_first_y, next_first_y, mv.disp_px, phase_corr);
+        let advance = compute_row_advance(prev_first_y, next_first_y, disp_design, phase_corr);
 
         ctx.trace.log(format!(
             "  {key} p={scroll_idx} scrolled notches={} disp={:.2}px score={:.3} m={:.3} corr={phase_corr:+.2}px adv={advance} ppn={pixels_per_notch:.2}",
@@ -992,7 +990,7 @@ mod tests {
 
     #[test]
     fn row_advance_stays_exact_across_top_fade_transition_and_subsequent_scrolls() {
-        // Page 0: unmasked from top (`MIN_ROW_TOP = 178.0`) through `UNMASKED_VIEW_BOTTOM = 7008.0`.
+        // The initial page has no top fade.
         let p0_phase = FIRST_ROW_Y;
         let p0_rows = visible_row_ys(
             p0_phase,
@@ -1001,11 +999,11 @@ mod tests {
             READABLE_CARD_H,
             UNMASKED_VIEW_BOTTOM,
         );
-        assert_eq!(p0_rows.len(), 37);
+        assert_eq!(p0_rows.len(), 18);
         assert_eq!(p0_rows[0], FIRST_ROW_Y);
 
-        // Scroll 0 -> 1: `min_top` shifts from 178.0 to 756.0 (`SCROLLED_MIN_ROW_TOP`).
-        let disp0 = 3520.0;
+        // The next page starts below the top fade.
+        let disp0 = 1760.0;
         let corr0 = 0.75;
         let p1_phase = p0_phase - disp0 + corr0;
         let p1_rows = visible_row_ys(
@@ -1015,15 +1013,15 @@ mod tests {
             READABLE_CARD_H,
             UNMASKED_VIEW_BOTTOM,
         );
-        assert_eq!(p1_rows.len(), 34);
+        assert_eq!(p1_rows.len(), 16);
         let adv0 = compute_row_advance(p0_rows[0], p1_rows[0], disp0, corr0);
         // Global row `adv0` sits at `p0_phase - disp0 + corr0 + adv0 * ROW_STEP`.
         let expected_y1 = p0_phase - disp0 + corr0 + adv0 as f64 * ROW_STEP;
         assert!((p1_rows[0] - expected_y1).abs() < 1e-9);
-        assert_eq!(adv0, 23);
+        assert_eq!(adv0, 12);
 
         // Scroll 1 -> 2: steady-state scrolled transition with boundary-crossing negative `corr`.
-        let disp1 = 5450.0;
+        let disp1 = 2180.0;
         let corr1 = -2.0;
         let p2_phase = p1_phase - disp1 + corr1;
         let p2_rows = visible_row_ys(

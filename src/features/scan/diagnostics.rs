@@ -59,8 +59,13 @@ impl DiagnosticTrace {
         let dt = self.started.elapsed().as_secs_f64();
         self.lines.push(format!("[+{dt:06.2}s] [SANITY] {text}"));
         self.sanity_issues.push(text);
-        if let (Some(img), Some(name)) = (frame, snap_name)
-            && !img.is_empty()
+        if let (Some(img), Some(name)) = (frame, snap_name) {
+            self.snapshot(name, img);
+        }
+    }
+
+    pub fn snapshot(&mut self, name: &str, img: &BgrImage) {
+        if !img.is_empty()
             && self.snapshots.len() < MAX_TRACE_SNAPSHOTS
             && !self.snapshots.iter().any(|(n, _)| n == name)
         {
