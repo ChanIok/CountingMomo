@@ -1,4 +1,7 @@
 mod compendium;
+mod courses;
+mod readables;
+mod records;
 mod rejuvenate;
 mod sketches;
 
@@ -11,5 +14,8 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
         ScanMode::Compendium => compendium::run(ctx),
         ScanMode::Sketches => sketches::run(ctx),
         ScanMode::Rejuvenate => rejuvenate::run(ctx),
+        ScanMode::Courses => courses::run(ctx),
+        ScanMode::Readables => readables::run(ctx),
+        ScanMode::Records => records::run(ctx),
     }
 }

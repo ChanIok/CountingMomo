@@ -1113,7 +1113,7 @@ mod tests {
         let cur = AppVersion::new(0, 3, 0);
         let cancel = AtomicBool::new(false);
 
-        let cat_v1 = build_synthetic_catalog(2, cur, AppVersion::ZERO, "3.0.1", 1_796_701_500);
+        let cat_v1 = build_synthetic_catalog(3, cur, AppVersion::ZERO, "3.0.1", 1_796_701_500);
         let server = MockServer::start(MockResponse {
             etag: "\"etag-1\"".to_string(),
             last_modified: "Tue, 08 Dec 2026 03:51:39 GMT".to_string(),
@@ -1156,7 +1156,7 @@ mod tests {
 
         // 5. Remote updates to a catalog requiring exe >= 0.4.0 -> keeps local 3.0.1 intact & reports ExeTooOld.
         let cat_v2 = build_synthetic_catalog(
-            2,
+            3,
             AppVersion::new(0, 4, 0),
             AppVersion::ZERO,
             "3.1.0",
@@ -1249,7 +1249,7 @@ mod tests {
         let dir = temp_dir("scan-autodl");
         let cur = AppVersion::current();
         let cancel = AtomicBool::new(false);
-        let cat_bytes = build_synthetic_catalog(2, cur, AppVersion::ZERO, "3.0.1", 1_796_701_500);
+        let cat_bytes = build_synthetic_catalog(3, cur, AppVersion::ZERO, "3.0.1", 1_796_701_500);
         let server = MockServer::start(MockResponse {
             etag: "\"scan-etag\"".to_string(),
             last_modified: "Tue, 08 Dec 2026 03:51:39 GMT".to_string(),

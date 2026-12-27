@@ -1,20 +1,20 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
-use crate::core::AppState;
 use crate::core::i18n::{self, Language};
-use crate::features::scan::Phase;
+use crate::core::{AppState, arg};
+use crate::features::scan::{Phase, ScanMode};
 use crate::ui::button::{self, Style};
 use crate::ui::drawing::{self, rect_f};
 use crate::ui::main_window::Page;
 
-pub const WINDOW_WIDTH: f32 = 480.0;
-pub const WINDOW_HEIGHT: f32 = 360.0;
+pub const WINDOW_WIDTH: f32 = 520.0;
+pub const WINDOW_HEIGHT: f32 = 456.0;
 pub const TITLEBAR_HEIGHT: f32 = 40.0;
 
 const OUTER_PAD: f32 = 6.0;
 const ISLAND_TOP: f32 = 42.0;
 const ISLAND_GAP: f32 = 4.0;
-const NAV_WIDTH: f32 = 136.0;
+const NAV_WIDTH: f32 = 148.0;
 /// 岛内内容距岛边的统一内边距，所有页面共用，保证左右边缘对齐。
 const CONTENT_INSET: f32 = 16.0;
 const WARNING_INSET: f32 = 12.0;
@@ -36,7 +36,12 @@ pub struct Layout {
     pub work_island: D2D_RECT_F,
     pub full_island: D2D_RECT_F,
 
-    pub mode_buttons: [D2D_RECT_F; 3],
+    pub mode_buttons: [D2D_RECT_F; ScanMode::COUNT],
+    pub nav_staging_card: D2D_RECT_F,
+    pub nav_staging_label: D2D_RECT_F,
+    pub nav_staging_clear: D2D_RECT_F,
+    pub nav_copy: D2D_RECT_F,
+    pub nav_save: D2D_RECT_F,
     pub nav_website: D2D_RECT_F,
     pub nav_github: D2D_RECT_F,
 
@@ -44,8 +49,10 @@ pub struct Layout {
     pub header_left: D2D_RECT_F,
     pub header_right: D2D_RECT_F,
     pub content_box: D2D_RECT_F,
+    pub mode_tip: D2D_RECT_F,
     pub metric_left: D2D_RECT_F,
     pub metric_right: D2D_RECT_F,
+    pub summary_card: D2D_RECT_F,
     pub warning_strip: D2D_RECT_F,
     pub warning_text: D2D_RECT_F,
     pub warning_diag: D2D_RECT_F,
@@ -55,6 +62,7 @@ pub struct Layout {
     pub primary: D2D_RECT_F,
     pub secondary: D2D_RECT_F,
     pub save: D2D_RECT_F,
+    pub clear_mode: D2D_RECT_F,
     pub details: D2D_RECT_F,
     pub diagnostic: D2D_RECT_F,
     pub report_issue: D2D_RECT_F,
@@ -62,6 +70,7 @@ pub struct Layout {
 
     pub back: D2D_RECT_F,
     pub subpage_meta: D2D_RECT_F,
+
     pub settings_version_note: D2D_RECT_F,
     pub settings_version_btn: D2D_RECT_F,
 
@@ -221,17 +230,62 @@ fn measure_main(
     let nav_inner_r = nav_r - 8.0;
     let mut y = ISLAND_TOP + 8.0;
     for slot in &mut layout.mode_buttons {
-        *slot = rect_f(nav_inner_l, y, nav_inner_r, y + 32.0);
-        y += 36.0;
+        *slot = rect_f(nav_inner_l, y, nav_inner_r, y + 30.0);
+        y += 33.0;
     }
 
-    layout.nav_github = rect_f(nav_inner_l, bottom - 8.0 - 28.0, nav_inner_r, bottom - 8.0);
+    layout.nav_github = rect_f(nav_inner_l, bottom - 8.0 - 26.0, nav_inner_r, bottom - 8.0);
     layout.nav_website = rect_f(
         nav_inner_l,
-        layout.nav_github.top - 2.0 - 28.0,
+        layout.nav_github.top - 2.0 - 26.0,
         nav_inner_r,
         layout.nav_github.top - 2.0,
     );
+
+    if view.ready_collection_count > 0 {
+        let workspace_shows_bundle_export = view.phase == Phase::Completed && view.has_success;
+        let card_b = layout.nav_website.top - 8.0;
+        if workspace_shows_bundle_export {
+            let card_t = card_b - 36.0;
+            layout.nav_staging_card = rect_f(nav_inner_l, card_t, nav_inner_r, card_b);
+            let clear_w = 44.0;
+            layout.nav_staging_clear = rect_f(
+                nav_inner_r - 4.0 - clear_w,
+                card_t + 6.0,
+                nav_inner_r - 4.0,
+                card_b - 6.0,
+            );
+            layout.nav_staging_label = rect_f(
+                nav_inner_l + 8.0,
+                card_t + 6.0,
+                layout.nav_staging_clear.left - 4.0,
+                card_b - 6.0,
+            );
+        } else {
+            let card_t = card_b - 68.0;
+            layout.nav_staging_card = rect_f(nav_inner_l, card_t, nav_inner_r, card_b);
+            let clear_w = 44.0;
+            layout.nav_staging_clear = rect_f(
+                nav_inner_r - 4.0 - clear_w,
+                card_t + 5.0,
+                nav_inner_r - 4.0,
+                card_t + 27.0,
+            );
+            layout.nav_staging_label = rect_f(
+                nav_inner_l + 8.0,
+                card_t + 6.0,
+                layout.nav_staging_clear.left - 4.0,
+                card_t + 26.0,
+            );
+            let btn_t = card_t + 32.0;
+            let btn_b = card_b - 8.0;
+            let btn_l = nav_inner_l + 6.0;
+            let btn_r = nav_inner_r - 6.0;
+            let save_w = 48.0;
+            layout.nav_save = rect_f(btn_r - save_w, btn_t, btn_r, btn_b);
+            layout.nav_copy = rect_f(btn_l, btn_t, layout.nav_save.left - 4.0, btn_b);
+        }
+    }
 
     let work_l = nav_r + ISLAND_GAP;
     let work_r = (width - OUTER_PAD).max(work_l + 240.0);
@@ -244,8 +298,8 @@ fn measure_main(
 
     let action_h = 34.0;
     let action_t = inner_b - action_h;
-    let primary_w = if chinese { 104.0 } else { 116.0 };
-    layout.primary = rect_f(inner_r - primary_w, action_t, inner_r, inner_b);
+    let default_primary_w = if chinese { 104.0 } else { 116.0 };
+    layout.primary = rect_f(inner_r - default_primary_w, action_t, inner_r, inner_b);
     layout.action_hint = rect_f(inner_l, action_t, layout.primary.left - 12.0, inner_b);
 
     layout.notice = rect_f(inner_l, action_t - 40.0, inner_r, action_t - 8.0);
@@ -258,6 +312,14 @@ fn measure_main(
         Phase::Ready | Phase::Stopped => {
             layout.eyebrow = prompt_title;
             layout.content_box = prompt_box;
+            if view.mode == ScanMode::Courses {
+                layout.mode_tip = rect_f(
+                    inner_l,
+                    prompt_box.bottom + 12.0,
+                    inner_r,
+                    prompt_box.bottom + 54.0,
+                );
+            }
         }
         Phase::Running | Phase::Stopping => {
             layout.header_left = rect_f(inner_l, inner_t, inner_r - 68.0, inner_t + 24.0);
@@ -265,10 +327,32 @@ fn measure_main(
             layout.content_box = rect_f(inner_l, inner_t + 32.0, inner_r, inner_t + 114.0);
         }
         Phase::Completed if view.has_success => {
-            let details_w = if chinese { 78.0 } else { 92.0 };
-            layout.details = rect_f(inner_r - details_w, inner_t - 2.0, inner_r, inner_t + 24.0);
-            layout.header_left =
-                rect_f(inner_l, inner_t, layout.details.left - 8.0, inner_t + 22.0);
+            let show_details = view.summary_count > 0;
+            let clear_label = i18n::tr(state, "action.clear_mode");
+            let clear_w = button::text_button_width(state, &clear_label, Style::Ghost)
+                .ceil()
+                .max(48.0);
+
+            let right_edge = if show_details {
+                let details_w = if chinese { 78.0 } else { 92.0 };
+                layout.details =
+                    rect_f(inner_r - details_w, inner_t - 2.0, inner_r, inner_t + 24.0);
+                layout.details.left - 2.0
+            } else {
+                inner_r
+            };
+            layout.clear_mode = rect_f(
+                right_edge - clear_w,
+                inner_t - 2.0,
+                right_edge,
+                inner_t + 24.0,
+            );
+            layout.header_left = rect_f(
+                inner_l,
+                inner_t,
+                (layout.clear_mode.left - 8.0).max(inner_l),
+                inner_t + 22.0,
+            );
 
             let card_t = inner_t + 32.0;
             let mut card_b = card_t + METRIC_CARD_HEIGHT;
@@ -288,15 +372,37 @@ fn measure_main(
                     logs_w,
                     !view.notice.is_empty(),
                 );
+            } else if view.ready_collection_count > 0 {
+                layout.summary_card = rect_f(inner_l, card_b + 12.0, inner_r, card_b + 50.0);
             }
+
             let gap = 10.0;
             let col_w = ((inner_r - inner_l - gap) * 0.5).floor();
             layout.metric_left = rect_f(inner_l, card_t, inner_l + col_w, card_b);
             layout.metric_right = rect_f(inner_l + col_w + gap, card_t, inner_r, card_b);
 
-            let save_label = i18n::tr(state, "action.save");
-            let save_w = button::text_button_width(state, &save_label, Style::Ghost);
-            let rescan_w = if chinese { 76.0 } else { 70.0 };
+            let rescan_label = i18n::tr(state, "action.rescan");
+            let rescan_w = button::text_button_width(state, &rescan_label, Style::Ghost)
+                .ceil()
+                .max(if chinese { 72.0 } else { 64.0 });
+            let copied_label = i18n::tr(state, "action.copied");
+            let bundle_label = i18n::tr_with(
+                state,
+                "action.copy_bundle",
+                vec![arg(view.ready_collection_count.max(1))],
+            );
+            let primary_w = button::text_button_width(state, &bundle_label, Style::Primary)
+                .max(button::text_button_width(
+                    state,
+                    &copied_label,
+                    Style::Primary,
+                ))
+                .ceil()
+                .max(if chinese { 116.0 } else { 120.0 });
+            layout.primary = rect_f(inner_r - primary_w, action_t, inner_r, inner_b);
+
+            let save_label = i18n::tr(state, "action.save_json");
+            let save_w = button::text_button_width(state, &save_label, Style::Ghost).ceil();
             layout.save = rect_f(inner_l, action_t, inner_l + save_w, inner_b);
             layout.secondary = rect_f(
                 layout.save.right + 4.0,
@@ -346,9 +452,10 @@ fn measure_details(layout: &mut Layout, view: &crate::ui::main_window::View) {
     let bottom = layout.full_island.bottom;
 
     let vp_l = island_l + CONTENT_INSET;
-    let vp_t = ISLAND_TOP + 50.0;
     let vp_r = island_r - CONTENT_INSET;
     let vp_b = bottom - 12.0;
+
+    let vp_t = ISLAND_TOP + 50.0;
     layout.scroll_viewport = rect_f(vp_l, vp_t, vp_r, vp_b);
     layout.content_top = vp_t;
 
@@ -550,6 +657,65 @@ mod tests {
         assert_eq!(ready.content_box, failed.content_box);
         assert_eq!(failed.content_box.top - failed.eyebrow.bottom, 8.0);
         assert_eq!(failed.content_box.bottom - failed.content_box.top, 64.0);
+    }
+
+    #[test]
+    fn nav_island_elements_never_overlap_for_six_modes_and_staging_card() {
+        let state = AppState::default();
+        let mut layout = Layout::default();
+        let view = View {
+            mode: ScanMode::Courses,
+            phase: Phase::Ready,
+            ready_collection_count: 3,
+            ..View::default()
+        };
+        measure_main(
+            &state,
+            &mut layout,
+            &view,
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            false,
+        );
+
+        for i in 0..5 {
+            assert!(layout.mode_buttons[i].bottom < layout.mode_buttons[i + 1].top);
+        }
+        assert!(layout.mode_buttons[5].bottom < layout.nav_staging_card.top);
+        assert!(layout.nav_staging_card.bottom < layout.nav_website.top);
+        assert!(layout.nav_website.bottom < layout.nav_github.top);
+        assert!(layout.nav_github.bottom <= layout.nav_island.bottom);
+        assert!(layout.nav_copy.right < layout.nav_save.left);
+    }
+
+    #[test]
+    fn completed_collection_footer_and_header_do_not_overlap() {
+        for lang in [Language::ZhCn, Language::EnUs] {
+            let state = AppState::default();
+            i18n::set_language(&state, lang);
+            let mut layout = Layout::default();
+            let view = View {
+                mode: ScanMode::Compendium,
+                phase: Phase::Completed,
+                has_success: true,
+                summary_count: 28,
+                ready_collection_count: 6,
+                ..View::default()
+            };
+            measure_main(
+                &state,
+                &mut layout,
+                &view,
+                WINDOW_WIDTH,
+                WINDOW_HEIGHT,
+                lang == Language::ZhCn,
+            );
+            assert!(layout.header_left.right < layout.clear_mode.left);
+            assert!(layout.clear_mode.right < layout.details.left);
+            assert!(layout.save.right < layout.secondary.left);
+            assert!(layout.secondary.right < layout.primary.left);
+            assert_eq!(layout.nav_copy.right, 0.0);
+        }
     }
 
     #[test]

@@ -566,6 +566,20 @@ pub(super) fn is_suit_detail_panel(
     ui: &UiTransform,
     catalog: &ScanCatalog,
 ) -> bool {
+    // On the main Sketches screen, the left sidebar shows 4..=7 category tabs (above `y ~= 970`)
+    // and `x = 112..324` at `center_dy` is empty sidebar backdrop, whereas row 7/8 column-0 suit
+    // cards (`x = 344..568`) overlap the right half of `[116..564, 115 + center_dy..773 + center_dy]`.
+    if ui.center_dy >= 400.0 && count_visible_tabs(bgr, ui) >= 4 {
+        return false;
+    }
+    let left_half = region_texture_stats(bgr, ui, 112.0, 130.0 + ui.center_dy, 212.0, 625.0);
+    if left_half.std < 10.0 || left_half.hgrad < 1.6 {
+        return false;
+    }
+    if ui.center_dy >= 400.0 && find_suit_list_slot(bgr, ui, catalog).0.is_some() {
+        return false;
+    }
+
     let Some(m) = match_suit_portrait(
         bgr,
         ui.px(116.0),
@@ -989,6 +1003,69 @@ mod tests {
         assert!(
             ps > 0.99,
             "pastel portrait with arch/borders should score > 0.99, got {ps:.3}"
+        );
+    }
+
+    #[test]
+    fn nine_row_suit_grid_overlapping_center_dy_is_not_detail_panel() {
+        let Ok(catalog) = crate::features::catalog::load() else {
+            return;
+        };
+        let Some(suit) = catalog.suits.iter().find(|s| s.classification == 3) else {
+            return;
+        };
+
+        let ui = UiTransform::new(960, 3840);
+        let (w, h) = (ui.width as usize, ui.height as usize);
+        let mut grid_buf = vec![130u8; w * h * 3];
+        for k in 0..7 {
+            paint_tab_label(&mut grid_buf, w, &ui, k, k == 3);
+        }
+
+        // Paint suit portrait into row 7 col 0 (`x = 388..612, y = 3295..3624`) and row 8 col 0
+        // (`y = 3751..4080`), which overlap `[116..564, 3415..4073]` on the 9-row Stylish grid.
+        let paint_portrait = |buf: &mut [u8], dx: f64, dy: f64, dw: f64, dh: f64| {
+            let px0 = ui.px(dx).round() as usize;
+            let py0 = ui.py(dy).round() as usize;
+            let pw = (ui.px(dw).round() as usize).max(1);
+            let ph = (ui.py(dh).round() as usize).max(1);
+            for py in 0..ph {
+                let ty = (py * catalog.suit_h / ph).min(catalog.suit_h - 1);
+                for px in 0..pw {
+                    let tx = (px * catalog.suit_w / pw).min(catalog.suit_w - 1);
+                    let ti = (ty * catalog.suit_w + tx) * 4;
+                    let a = suit.portrait[ti + 3] as u32;
+                    let bg = 225u32;
+                    let r = ((suit.portrait[ti] as u32 * a + bg * (255 - a)) / 255) as u8;
+                    let g = ((suit.portrait[ti + 1] as u32 * a + bg * (255 - a)) / 255) as u8;
+                    let b = ((suit.portrait[ti + 2] as u32 * a + bg * (255 - a)) / 255) as u8;
+                    let iy = py0 + py;
+                    let ix = px0 + px;
+                    if iy < h && ix < w {
+                        let o = (iy * w + ix) * 3;
+                        buf[o..o + 3].copy_from_slice(&[b, g, r]);
+                    }
+                }
+            }
+        };
+
+        for row in [0usize, 7, 8] {
+            let ry = SUIT_CARD_Y0 + row as f64 * SUIT_LIST_ROW_STEP + SUIT_PORTRAIT_DY;
+            paint_portrait(&mut grid_buf, SUIT_LIST_X0, ry, SUIT_LIST_W, SUIT_LIST_H);
+        }
+        let grid_img = BgrImage::from_raw(w, h, grid_buf);
+        assert!(
+            !is_suit_detail_panel(&grid_img, &ui, &catalog),
+            "9-row suit grid must never be misclassified as suit detail panel"
+        );
+
+        // True detail panel: no sidebar tabs, no row-0 suit grid, full 448x658 centered portrait.
+        let mut detail_buf = vec![96u8; w * h * 3];
+        paint_portrait(&mut detail_buf, 116.0, 115.0 + ui.center_dy, 448.0, 658.0);
+        let detail_img = BgrImage::from_raw(w, h, detail_buf);
+        assert!(
+            is_suit_detail_panel(&detail_img, &ui, &catalog),
+            "real centered suit detail portrait must be recognized"
         );
     }
 }

@@ -1,4 +1,4 @@
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1DeviceContext,
 };
@@ -7,6 +7,7 @@ use windows_numerics::Matrix3x2;
 use crate::core::i18n;
 use crate::core::{AppState, Error, arg};
 use crate::features::catalog::CatalogStatus;
+use crate::features::result;
 use crate::features::scan::{Phase, ScanMode, Stage};
 use crate::ui::button::{self, Accessory, Action, Glyph, Spec, Style, ThemeChoice};
 use crate::ui::composition;
@@ -18,21 +19,7 @@ use crate::ui::theme::{self, Palette, radius};
 const PROMPT_INSET_X: f32 = 16.0;
 
 fn format_count(value: i32) -> String {
-    let raw = value.to_string();
-    let negative = raw.starts_with('-');
-    let digits = if negative { &raw[1..] } else { &raw[..] };
-    let mut out = String::with_capacity(raw.len() + digits.len() / 3);
-    if negative {
-        out.push('-');
-    }
-    let len = digits.len();
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+    result::format_count(i64::from(value))
 }
 
 fn format_elapsed(state: &AppState, seconds: i64) -> String {
@@ -88,6 +75,24 @@ fn draw_prompt_title(
     );
 }
 
+fn draw_wrapped_centered(
+    state: &AppState,
+    target: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    text: &str,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let width = (rect.right - rect.left).max(1.0);
+    let Some((layout, height)) = drawing::wrapped_text_layout(state, text, width, size) else {
+        return;
+    };
+    let origin = point_f(rect.left, (rect.top + rect.bottom - height) * 0.5);
+    if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&color, None) } {
+        unsafe { target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+    }
+}
+
 fn draw_failure_card(
     state: &AppState,
     target: &ID2D1DeviceContext,
@@ -138,6 +143,7 @@ fn draw_metric_card(
         Alignment::Leading,
         DEFAULT_FONT,
     );
+    let value_size = if value.len() >= 8 { 24.0 } else { 30.0 };
     drawing::text_tabular(
         state,
         target,
@@ -148,7 +154,7 @@ fn draw_metric_card(
             rect.right - 16.0,
             content_top + METRIC_CARD_HEIGHT - 14.0,
         ),
-        30.0,
+        value_size,
         if value_muted && !colors.high_contrast {
             colors.muted
         } else {
@@ -264,16 +270,25 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
 
     match view.page {
         Page::Main => {
-            // Left navigation island: 3 strictly equal-width modes + bottom external links.
-            let modes = [
-                (ScanMode::Compendium, "mode.compendium"),
-                (ScanMode::Sketches, "mode.sketches"),
-                (ScanMode::Rejuvenate, "mode.rejuvenate"),
-            ];
-            for (idx, (mode, key)) in modes.into_iter().enumerate() {
+            // Left navigation island: 6 collection modes.
+            for mode in ScanMode::ALL {
+                let idx = mode.index();
+                let key = match mode {
+                    ScanMode::Compendium => "mode.compendium",
+                    ScanMode::Sketches => "mode.sketches",
+                    ScanMode::Rejuvenate => "mode.rejuvenate",
+                    ScanMode::Courses => "mode.courses",
+                    ScanMode::Readables => "mode.readables",
+                    ScanMode::Records => "mode.records",
+                };
                 push(Spec {
                     action: Action::SelectMode(mode),
                     label: i18n::tr(state, key),
+                    accessory: if view.mode_ready[idx] {
+                        Accessory::Checkmark
+                    } else {
+                        Accessory::None
+                    },
                     bounds: layout.mode_buttons[idx],
                     clip: full_clip,
                     style: Style::NavItem,
@@ -281,6 +296,53 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                     enabled: !active,
                     selected: view.mode == mode,
                     focused: view.focused == Action::SelectMode(mode),
+                    ..Default::default()
+                });
+            }
+
+            if layout.nav_staging_clear.right > layout.nav_staging_clear.left {
+                push(Spec {
+                    action: Action::ClearAllCollections,
+                    label: i18n::tr(state, "action.clear_all"),
+                    bounds: layout.nav_staging_clear,
+                    clip: full_clip,
+                    style: Style::Ghost,
+                    align: Alignment::Center,
+                    enabled: !active,
+                    focused: view.focused == Action::ClearAllCollections,
+                    subtle_text: true,
+                    ..Default::default()
+                });
+            }
+
+            if layout.nav_copy.right > layout.nav_copy.left {
+                push(Spec {
+                    action: Action::CopyBundle,
+                    label: if view.copied_bundle {
+                        i18n::tr(state, "action.copied")
+                    } else {
+                        i18n::tr(state, "action.copy_bundle_short")
+                    },
+                    bounds: layout.nav_copy,
+                    clip: full_clip,
+                    style: Style::TitleUpdate,
+                    align: Alignment::Center,
+                    enabled: !active,
+                    focused: view.focused == Action::CopyBundle,
+                    ..Default::default()
+                });
+            }
+
+            if layout.nav_save.right > layout.nav_save.left {
+                push(Spec {
+                    action: Action::SaveBundle,
+                    label: i18n::tr(state, "action.save"),
+                    bounds: layout.nav_save,
+                    clip: full_clip,
+                    style: Style::Secondary,
+                    align: Alignment::Center,
+                    enabled: !active,
+                    focused: view.focused == Action::SaveBundle,
                     ..Default::default()
                 });
             }
@@ -347,16 +409,31 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                     });
                 }
                 Phase::Completed if view.has_success => {
+                    if layout.details.right > layout.details.left {
+                        push(Spec {
+                            action: Action::Details,
+                            label: i18n::tr(state, "action.details"),
+                            bounds: layout.details,
+                            clip: full_clip,
+                            style: Style::Ghost,
+                            glyph: Glyph::Chevron,
+                            align: Alignment::Center,
+                            enabled: true,
+                            focused: view.focused == Action::Details,
+                            subtle_text: true,
+                            ..Default::default()
+                        });
+                    }
+
                     push(Spec {
-                        action: Action::Details,
-                        label: i18n::tr(state, "action.details"),
-                        bounds: layout.details,
+                        action: Action::ClearMode,
+                        label: i18n::tr(state, "action.clear_mode"),
+                        bounds: layout.clear_mode,
                         clip: full_clip,
                         style: Style::Ghost,
-                        glyph: Glyph::Chevron,
                         align: Alignment::Center,
                         enabled: true,
-                        focused: view.focused == Action::Details,
+                        focused: view.focused == Action::ClearMode,
                         subtle_text: true,
                         ..Default::default()
                     });
@@ -390,14 +467,14 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                     }
 
                     push(Spec {
-                        action: Action::Save,
-                        label: i18n::tr(state, "action.save"),
+                        action: Action::SaveBundle,
+                        label: i18n::tr(state, "action.save_json"),
                         bounds: layout.save,
                         clip: full_clip,
                         style: Style::Ghost,
                         align: Alignment::Center,
                         enabled: true,
-                        focused: view.focused == Action::Save,
+                        focused: view.focused == Action::SaveBundle,
                         subtle_text: true,
                         ..Default::default()
                     });
@@ -416,18 +493,22 @@ fn build_buttons(state: &AppState, window: &State) -> Vec<Spec> {
                     });
 
                     push(Spec {
-                        action: Action::Primary,
-                        label: if view.copied {
+                        action: Action::CopyBundle,
+                        label: if view.copied_bundle {
                             i18n::tr(state, "action.copied")
                         } else {
-                            i18n::tr(state, "action.copy")
+                            i18n::tr_with(
+                                state,
+                                "action.copy_bundle",
+                                vec![arg(view.ready_collection_count.max(1))],
+                            )
                         },
                         bounds: layout.primary,
                         clip: full_clip,
                         style: Style::Primary,
                         align: Alignment::Center,
                         enabled: true,
-                        focused: view.focused == Action::Primary,
+                        focused: view.focused == Action::CopyBundle,
                         ..Default::default()
                     });
                 }
@@ -617,6 +698,30 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                             draw_island(target, layout.nav_island, &colors, px);
                             draw_island(target, layout.work_island, &colors, px);
 
+                            if layout.nav_staging_card.right > layout.nav_staging_card.left {
+                                drawing::fill(
+                                    target,
+                                    layout.nav_staging_card,
+                                    colors.sub,
+                                    radius::CONTAINER,
+                                );
+                                let ready_text = i18n::tr_with(
+                                    state,
+                                    "bundle.ready_count",
+                                    vec![arg(view.ready_collection_count)],
+                                );
+                                drawing::text_tabular(
+                                    state,
+                                    target,
+                                    &ready_text,
+                                    layout.nav_staging_label,
+                                    11.5,
+                                    colors.muted,
+                                    Alignment::Leading,
+                                    Weight::Normal,
+                                );
+                            }
+
                             match view.phase {
                                 Phase::Ready | Phase::Stopped => {
                                     draw_prompt_title(
@@ -636,22 +741,42 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                         ScanMode::Compendium => "scan.path.compendium",
                                         ScanMode::Sketches => "scan.path.sketches",
                                         ScanMode::Rejuvenate => "scan.path.rejuvenate",
+                                        ScanMode::Courses => "scan.path.courses",
+                                        ScanMode::Readables => "scan.path.readables",
+                                        ScanMode::Records => "scan.path.records",
                                     };
-                                    drawing::text_single_line(
+                                    draw_wrapped_centered(
                                         state,
                                         target,
-                                        &i18n::tr(state, path_key),
                                         rect_f(
                                             layout.content_box.left + PROMPT_INSET_X,
-                                            layout.content_box.top,
+                                            layout.content_box.top + 8.0,
                                             layout.content_box.right - PROMPT_INSET_X,
-                                            layout.content_box.bottom,
+                                            layout.content_box.bottom - 8.0,
                                         ),
-                                        16.0,
+                                        &i18n::tr(state, path_key),
+                                        15.0,
                                         colors.text,
-                                        Alignment::Leading,
-                                        DEFAULT_FONT,
                                     );
+
+                                    if layout.mode_tip.right > layout.mode_tip.left
+                                        && view.mode == ScanMode::Courses
+                                    {
+                                        let tip = i18n::tr(state, "scan.hint.courses");
+                                        draw_wrapped_centered(
+                                            state,
+                                            target,
+                                            rect_f(
+                                                layout.mode_tip.left + 2.0,
+                                                layout.mode_tip.top,
+                                                layout.mode_tip.right - 2.0,
+                                                layout.mode_tip.bottom,
+                                            ),
+                                            &tip,
+                                            13.5,
+                                            colors.muted,
+                                        );
+                                    }
 
                                     let (hint_text, hint_color) = if !view.game_running {
                                         (i18n::tr(state, "scan.start_game"), colors.muted)
@@ -817,10 +942,15 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                         state,
                                         view.completed_seconds.round() as i64,
                                     );
+                                    let header_total = if view.total > 0 {
+                                        view.total
+                                    } else {
+                                        view.owned
+                                    };
                                     let top_meta = i18n::tr_with(
                                         state,
                                         "summary.total_elapsed",
-                                        vec![arg(format_count(view.total)), arg(elapsed_text)],
+                                        vec![arg(format_count(header_total)), arg(elapsed_text)],
                                     );
                                     drawing::text_tabular(
                                         state,
@@ -833,24 +963,48 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                         Weight::Normal,
                                     );
 
-                                    let (first_label, second_label) = match view.result_mode {
+                                    let (
+                                        first_label,
+                                        first_val,
+                                        second_label,
+                                        second_val,
+                                        second_muted,
+                                    ) = match view.result_mode {
                                         ScanMode::Rejuvenate => (
                                             i18n::tr(state, "summary.glowed_up"),
+                                            format_count(view.owned),
                                             i18n::tr(state, "summary.not_glowed_up"),
+                                            format_count((view.total - view.owned).max(0)),
+                                            true,
+                                        ),
+                                        ScanMode::Courses if view.total > 0 => (
+                                            i18n::tr(state, "summary.completed"),
+                                            format_count(view.owned),
+                                            i18n::tr(state, "summary.uncompleted"),
+                                            format_count((view.total - view.owned).max(0)),
+                                            true,
+                                        ),
+                                        ScanMode::Courses => (
+                                            i18n::tr(state, "summary.courses_recorded"),
+                                            format_count(view.owned),
+                                            i18n::tr(state, "summary.stages_completed"),
+                                            format_count(view.courses_stages),
+                                            false,
                                         ),
                                         _ => (
                                             i18n::tr(state, "summary.owned"),
+                                            format_count(view.owned),
                                             i18n::tr(state, "summary.unowned"),
+                                            format_count((view.total - view.owned).max(0)),
+                                            true,
                                         ),
                                     };
-                                    let owned_val = format_count(view.owned);
-                                    let rest_val = format_count((view.total - view.owned).max(0));
                                     draw_metric_card(
                                         state,
                                         target,
                                         layout.metric_left,
                                         &first_label,
-                                        &owned_val,
+                                        &first_val,
                                         false,
                                         &colors,
                                     );
@@ -859,10 +1013,35 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                         target,
                                         layout.metric_right,
                                         &second_label,
-                                        &rest_val,
-                                        true,
+                                        &second_val,
+                                        second_muted,
                                         &colors,
                                     );
+
+                                    if layout.summary_card.right > layout.summary_card.left {
+                                        let card = layout.summary_card;
+                                        drawing::fill(target, card, colors.sub, radius::CONTAINER);
+                                        let hint = i18n::tr_with(
+                                            state,
+                                            "bundle.staging_hint",
+                                            vec![arg(view.ready_collection_count)],
+                                        );
+                                        drawing::text_single_line(
+                                            state,
+                                            target,
+                                            &hint,
+                                            rect_f(
+                                                card.left + 14.0,
+                                                card.top,
+                                                card.right - 14.0,
+                                                card.bottom,
+                                            ),
+                                            12.0,
+                                            colors.muted,
+                                            Alignment::Leading,
+                                            DEFAULT_FONT,
+                                        );
+                                    }
 
                                     if !view.warning.is_empty() {
                                         drawing::fill(
@@ -918,7 +1097,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                 0
                             };
                             let meta = format!(
-                                "{} / {} · {}%",
+                                "{} / {} ・ {}%",
                                 format_count(view.owned),
                                 format_count(view.total),
                                 pct
@@ -957,10 +1136,11 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                     let cell = rect_f(x, y, x + col_w, y + cell_h);
 
                                     drawing::fill(target, cell, colors.sub, radius::CONTROL);
+                                    let cat_label = super::category_label(state, &summary.id);
                                     drawing::text_single_line(
                                         state,
                                         target,
-                                        &i18n::tr(state, &format!("category.{}", summary.id)),
+                                        &cat_label,
                                         rect_f(
                                             cell.left + 12.0,
                                             cell.top + 8.0,
@@ -1016,6 +1196,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                 target.PopAxisAlignedClip();
                             }
 
+                            let vp = layout.scroll_viewport;
                             let max_scroll = layout.max_scroll();
                             if max_scroll > 0.5 {
                                 let vp_h = (vp.bottom - vp.top).max(1.0);

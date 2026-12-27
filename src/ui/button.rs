@@ -55,7 +55,10 @@ pub enum Action {
     Back,
     Details,
     Diagnostic,
-    Save,
+    CopyBundle,
+    SaveBundle,
+    ClearMode,
+    ClearAllCollections,
     SetTheme(ThemeChoice),
     Website,
     Repository,
@@ -105,6 +108,7 @@ pub enum Accessory {
     #[default]
     None,
     Switch(bool),
+    Checkmark,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -756,7 +760,12 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                     } else {
                         6.0
                     };
-                    let text_rect = rect_f(pad, 0.0, width - pad, height);
+                    let right_pad = if spec.accessory == Accessory::Checkmark {
+                        22.0
+                    } else {
+                        pad
+                    };
+                    let text_rect = rect_f(pad, 0.0, (width - right_pad).max(pad), height);
                     drawing::text_single_line(
                         app,
                         target,
@@ -767,6 +776,30 @@ fn paint_button(app: &AppState, btn: &mut Button, colors: &Palette, dpi: u32) ->
                         spec.align,
                         DEFAULT_FONT,
                     );
+                    if spec.accessory == Accessory::Checkmark {
+                        let cx = width - 13.0;
+                        let cy = height * 0.5;
+                        let check_color = if colors.high_contrast && spec.selected {
+                            colors.accent_text
+                        } else {
+                            colors.accent
+                        };
+                        let stroke = 1.5_f32.max(px * 1.4);
+                        drawing::line(
+                            target,
+                            point_f(cx - 3.5, cy + 0.2),
+                            point_f(cx - 1.0, cy + 2.8),
+                            check_color,
+                            stroke,
+                        );
+                        drawing::line(
+                            target,
+                            point_f(cx - 1.0, cy + 2.8),
+                            point_f(cx + 3.8, cy - 2.6),
+                            check_color,
+                            stroke,
+                        );
+                    }
                 }
             }
         },
@@ -865,8 +898,9 @@ pub fn sync(
         let changed = repaint
             || dpi_changed
             || btn.spec.label != spec.label
-            || matches!(btn.spec.accessory, Accessory::Switch(_))
-                != matches!(spec.accessory, Accessory::Switch(_))
+            || (btn.spec.accessory != spec.accessory
+                && !(matches!(btn.spec.accessory, Accessory::Switch(_))
+                    && matches!(spec.accessory, Accessory::Switch(_))))
             || btn.spec.style != spec.style
             || btn.spec.glyph != spec.glyph
             || btn.spec.align != spec.align
