@@ -334,7 +334,10 @@ fn measure_main(
                 .max(48.0);
 
             let right_edge = if show_details {
-                let details_w = if chinese { 78.0 } else { 92.0 };
+                let details_label = i18n::tr(state, "action.details");
+                let details_w = button::chevron_button_width(state, &details_label, Style::Ghost)
+                    .ceil()
+                    .max(48.0);
                 layout.details =
                     rect_f(inner_r - details_w, inner_t - 2.0, inner_r, inner_t + 24.0);
                 layout.details.left - 2.0
