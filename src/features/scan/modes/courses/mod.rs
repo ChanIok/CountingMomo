@@ -296,6 +296,7 @@ fn exit_theme_detail(ctx: &mut ScanContext, ui: &UiTransform) -> Result<Frame, E
 }
 
 pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
+    let started = Instant::now();
     let catalog = ctx.load_catalog()?;
     let target = ctx.prepare_window(COURSES_WIDTH, COURSES_HEIGHT)?;
     let ui = UiTransform::new(target.width, target.height);
@@ -418,6 +419,8 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
                 let scanned = scan_theme(ctx, &ui, &catalog, book, theme, detail_frame);
                 let outcome = ctx.must(scanned)?;
                 let mut entries = outcome.entries;
+                let mut stage_summary = outcome.stage_summary;
+                let mut stage_images = outcome.stage_images;
                 let mut unbound_progressed = outcome.unbound_progressed;
                 let mut computed_pct = compute_theme_percent(theme, &entries);
 
@@ -486,6 +489,16 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
                                 entries,
                                 retry_outcome.entries,
                             );
+                            if source == "retry" {
+                                stage_summary = retry_outcome.stage_summary;
+                                stage_images = retry_outcome.stage_images;
+                            } else if source == "merged" && chosen_pct != expected {
+                                stage_images.extend(retry_outcome.stage_images);
+                                stage_summary = format!(
+                                    "initial {stage_summary} retry {}",
+                                    retry_outcome.stage_summary
+                                );
+                            }
                             unbound_progressed = match source {
                                 "retry" => retry_outcome.unbound_progressed,
                                 "initial" => unbound_progressed,
@@ -513,6 +526,17 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
                 if let Some(badge) = badge_pct {
                     let expected = badge.value;
                     if computed_pct != expected {
+                        for (i, images) in stage_images.chunks(32).enumerate() {
+                            if let Some(sheet) = theme::stage_sheet(images) {
+                                let name =
+                                    format!("course_stage_{}_{:02}", theme.obfs_theme_id, i + 1);
+                                ctx.trace.snapshot(&name, &sheet);
+                            }
+                        }
+                        ctx.trace.log(format!(
+                            "course stage_check theme={} {stage_summary}",
+                            theme.obfs_theme_id
+                        ));
                         ctx.trace.issue(
                             format!(
                                 "course_ach_{}: percent_mismatch theme={} slot={} expected={expected}% computed={computed_pct}% tasks={}",
@@ -613,7 +637,8 @@ pub fn run(ctx: &mut ScanContext) -> Result<ExportData, ScanInterrupt> {
     }
 
     ctx.trace.log(format!(
-        "courses finished: visited_tabs={visited_tabs:?} recorded_tasks={} sanity_issues={}",
+        "courses finished: total_ms={} visited_tabs={visited_tabs:?} recorded_tasks={} sanity_issues={}",
+        started.elapsed().as_millis(),
         courses_map.len(),
         ctx.trace.sanity_issues.len(),
     ));

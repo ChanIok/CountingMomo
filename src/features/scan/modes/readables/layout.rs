@@ -1,7 +1,10 @@
 use crate::features::scan::types::BoxRect;
 
-pub(super) const REF_WIDTH: i32 = 1920;
-pub(super) const REF_HEIGHT: i32 = 7680;
+pub(super) const CAPTURE_WIDTH: i32 = 1360;
+pub(super) const CAPTURE_HEIGHT: i32 = 2720;
+
+// Layout stays in 1920-wide design units until sampling or sending input.
+const REF_HEIGHT: i32 = CAPTURE_HEIGHT * 1920 / CAPTURE_WIDTH;
 
 pub(super) const COMPARISON_RECT: BoxRect = [243, 200, 1870, REF_HEIGHT - 120];
 pub(super) const CHANNEL_TOLERANCE: u8 = 4;
@@ -31,7 +34,7 @@ pub(super) const SORT_BTN_CLICK: [i32; 2] = [1665, REF_HEIGHT - 48];
 pub(super) const PARK_X: f64 = 600.0;
 pub(super) const PARK_Y: f64 = 40.0;
 
-/// Stretched tile viewport (`[258, 186, 1878, 7560]` at 1920x7680).
+/// Stretched tile viewport in design units.
 pub(super) const TILE_VIEW_LEFT: f64 = 258.0;
 pub(super) const TILE_VIEW_TOP: f64 = 186.0;
 pub(super) const TILE_VIEW_RIGHT: f64 = 1878.0;
@@ -39,8 +42,9 @@ pub(super) const TILE_VIEW_BOTTOM: f64 = (REF_HEIGHT - 120) as f64;
 
 /// Top and bottom list edge fade bounds (~7.5% of the stretched tile viewport height).
 /// Top fade applies only when scrolled away from the top; bottom fade applies until list bottom.
-pub(super) const SCROLLED_MIN_ROW_TOP: f64 = 756.0;
-pub(super) const UNMASKED_VIEW_BOTTOM: f64 = 7008.0;
+const EDGE_FADE: f64 = (TILE_VIEW_BOTTOM - TILE_VIEW_TOP) * 0.075;
+pub(super) const SCROLLED_MIN_ROW_TOP: f64 = TILE_VIEW_TOP + EDGE_FADE + 16.0;
+pub(super) const UNMASKED_VIEW_BOTTOM: f64 = TILE_VIEW_BOTTOM - EDGE_FADE;
 
 pub(super) const COL_COUNT: usize = 3;
 pub(super) const COL_XS: [f64; COL_COUNT] = [258.0, 799.0, 1340.0];

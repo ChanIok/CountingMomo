@@ -3,9 +3,9 @@ use windows::Win32::Foundation::POINT;
 use crate::features::scan::shared::UiTransform;
 use crate::features::scan::types::BoxRect;
 
-/// Target borderless capture dimensions (`scale = 1.0`, `design_h = 7680.0`).
-pub(super) const COURSES_WIDTH: i32 = 1920;
-pub(super) const COURSES_HEIGHT: i32 = 7680;
+/// Target borderless capture dimensions (1:2 portrait).
+pub(super) const COURSES_WIDTH: i32 = 1360;
+pub(super) const COURSES_HEIGHT: i32 = 2720;
 
 /// GPU stability tolerances absorbing subtle glow/glint animations on entrance and scrapbook panels.
 pub(super) const CHANNEL_TOLERANCE: u8 = 24;
@@ -63,8 +63,15 @@ const SPECIAL_ICON_SIDE: f64 = 225.6;
 /// Right scrapbook scroll area in design coordinates (0.9x scaled container centered in frame).
 pub(super) const SCRAPBOOK_X0: f64 = 628.0;
 pub(super) const SCRAPBOOK_X1: f64 = 1898.0;
-pub(super) const VIEWPORT_TOP_Y: f64 = 339.0;
-pub(super) const VIEWPORT_BOTTOM_Y: f64 = 7341.0;
+
+/// The centered 0.9x scrapbook moves each edge by 5% of the extra design height.
+pub(super) fn viewport_top(ui: &UiTransform) -> f64 {
+    (ui.design_h - 900.0) * 0.05
+}
+
+pub(super) fn viewport_bottom(ui: &UiTransform) -> f64 {
+    ui.design_h - viewport_top(ui)
+}
 
 /// Circular story number badge horizontal band in design coordinates.
 pub(super) const STORY_NUM_X0: f64 = 612.0;
@@ -155,9 +162,9 @@ pub(super) fn stability_rect(ui: &UiTransform) -> BoxRect {
 pub(super) fn scrapbook_scroll_bounds(ui: &UiTransform) -> BoxRect {
     [
         ui.px(760.0).round() as i32,
-        ui.py(VIEWPORT_TOP_Y + 120.0).round() as i32,
+        ui.py(viewport_top(ui) + 120.0).round() as i32,
         ui.px(1820.0).round().min(ui.width as f64) as i32,
-        ui.py(VIEWPORT_BOTTOM_Y - 120.0)
+        ui.py(viewport_bottom(ui) - 120.0)
             .round()
             .min(ui.height as f64) as i32,
     ]

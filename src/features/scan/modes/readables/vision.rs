@@ -8,6 +8,7 @@ use crate::features::scan::modes::readables::layout::{
     ICON_BOX, LEFT_TABS, PHASE_STRIP_DX0, PHASE_STRIP_DX1, REGION_BOX, ROW_STEP, TILE_BG_RGB,
     TILE_FG_RGB, TITLE_BOX,
 };
+use crate::features::scan::shared::UiTransform;
 use crate::features::scan::shared::visual::refine_phase_offset;
 use crate::utils::image;
 use crate::vision::ops::{
@@ -83,8 +84,8 @@ pub(super) fn load_search_template() -> Result<FloatImage, Error> {
 }
 
 /// Match the top-right compendium search header badge (`resources/compendium/search.png`, 0.5x)
-/// against a full-scale (`scale = 1.0`) frame by 2x downsampling the corresponding top-right region.
-pub(super) fn search_header_score(bgr: &BgrImage, template: &FloatImage) -> f64 {
+/// against the corresponding top-right region at template resolution.
+pub(super) fn search_header_score(bgr: &BgrImage, ui: &UiTransform, template: &FloatImage) -> f64 {
     const TOLERANCE: i32 = 4;
     let out_w = template.width() + (2 * TOLERANCE) as usize;
     let out_h = template.height() + (2 * TOLERANCE) as usize;
@@ -93,7 +94,15 @@ pub(super) fn search_header_score(bgr: &BgrImage, template: &FloatImage) -> f64 
     let rw = (out_w * 2) as f64;
     let rh = (out_h * 2) as f64;
 
-    let rgb = downsample_bgr_to_rgb(bgr, rx, ry, rw, rh, out_w, out_h);
+    let rgb = downsample_bgr_to_rgb(
+        bgr,
+        ui.px(rx),
+        ui.py(ry),
+        ui.px(rw),
+        ui.py(rh),
+        out_w,
+        out_h,
+    );
     let mut gray_data = Vec::with_capacity(out_w * out_h);
     for px in rgb.as_chunks::<3>().0 {
         let l = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
@@ -105,41 +114,46 @@ pub(super) fn search_header_score(bgr: &BgrImage, template: &FloatImage) -> f64 
         .max_val
 }
 
-/// Measure sharp top and bottom selection frame borders on one left gallery tab at `scale = 1.0`
-/// (2x scaled analogue of `compendium/menu_vision::clothing_selection_border`).
-fn tab_selection_border(bgr: &BgrImage, tab_index: usize) -> f32 {
+fn pixel_rect(ui: &UiTransform, rect: [i32; 4]) -> [i32; 4] {
+    rect.map(|v| (v as f64 * ui.scale).round() as i32)
+}
+
+/// Measure both selection borders at the native capture scale.
+fn tab_selection_border(bgr: &BgrImage, ui: &UiTransform, tab_index: usize) -> f32 {
     let tab = LEFT_TABS[tab_index];
     let cy = (tab[1] + tab[3]) / 2;
-    let top_edge = cy - 68;
-    let bottom_edge = cy + 66;
-    let strip_top = top_edge - 12;
-    let strip_h = (bottom_edge + 12) - strip_top;
-    if strip_top < 0 || strip_top + strip_h > bgr.height() as i32 || bgr.width() < 180 {
+    let top_edge = ui.py((cy - 68) as f64).round() as i32;
+    let bottom_edge = ui.py((cy + 66) as f64).round() as i32;
+    let radius = ui.py(4.0).round().max(1.0) as usize;
+    let pad = 3 * radius as i32;
+    let strip_top = top_edge - pad;
+    let strip_h = bottom_edge + pad - strip_top;
+    let [left, _, right, _] = pixel_rect(ui, [52, 0, 180, 0]);
+    if strip_top < 0 || strip_top + strip_h > bgr.height() as i32 || bgr.width() < right as usize {
         return 0.0;
     }
-
-    let strip = Rect::new(52, strip_top, 128, strip_h);
+    let strip = Rect::new(left, strip_top, right - left, strip_h);
     let value = bgr.crop(strip).to_gray().to_f32();
     let rows = value.reduce_avg_rows(Rect::new(0, 0, strip.width, strip.height));
 
     let edge = |y: i32| {
         let center = (y - strip_top) as usize;
-        let lo = center.saturating_sub(4).max(4);
-        let hi = (center + 4).min(rows.len().saturating_sub(5));
+        let lo = center - radius;
+        let hi = center + radius;
         (lo..=hi)
-            .map(|i| rows[i] - rows[i - 4].max(rows[i + 4]))
+            .map(|i| rows[i] - rows[i - radius].max(rows[i + radius]))
             .fold(0.0f32, f32::max)
     };
     edge(top_edge).min(edge(bottom_edge))
 }
 
-pub(super) fn detect_active_left_tab(bgr: &BgrImage) -> Option<usize> {
+pub(super) fn detect_active_left_tab(bgr: &BgrImage, ui: &UiTransform) -> Option<usize> {
     let mut best_idx = 0usize;
     let mut best = 0.0f32;
     let mut second = 0.0f32;
 
     for idx in 0..LEFT_TABS.len() {
-        let score = tab_selection_border(bgr, idx);
+        let score = tab_selection_border(bgr, ui, idx);
         if score > best {
             second = best;
             best = score;
@@ -160,6 +174,7 @@ pub(super) fn detect_active_left_tab(bgr: &BgrImage) -> Option<usize> {
 /// Keeps top-2 languages when top-1 margin is below `0.06` so page-1 tile confirmations lock it.
 pub(super) fn detect_header_language_candidates(
     bgr: &BgrImage,
+    ui: &UiTransform,
     catalog: &ScanCatalog,
 ) -> HeaderLangCandidates {
     let w = catalog.anchor_w;
@@ -179,7 +194,14 @@ pub(super) fn detect_header_language_candidates(
         HEADER_ANCHOR_X0 + w as i32 * scale,
         top + h as i32 * scale,
     ];
-    let raw_ink = extract_soft_ink(bgr, rect, HEADER_BG_RGB, HEADER_FG_RGB, w, h);
+    let raw_ink = extract_soft_ink(
+        bgr,
+        pixel_rect(ui, rect),
+        HEADER_BG_RGB,
+        HEADER_FG_RGB,
+        w,
+        h,
+    );
     let raw_best = detect_language_from_anchors(&raw_ink, w, h, &catalog.ui_anchors_readables);
 
     let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(LANG_COUNT);
@@ -259,6 +281,7 @@ pub(super) fn parse_count_pair(text: &str, expected_total: usize) -> Option<(usi
 /// Parse `(owned, total)` from the readables header counter using `header_count_glyphs`.
 pub(super) fn parse_header_counts(
     bgr: &BgrImage,
+    ui: &UiTransform,
     catalog: &ScanCatalog,
     anchor_lang: Option<usize>,
 ) -> Option<(usize, usize)> {
@@ -319,7 +342,14 @@ pub(super) fn parse_header_counts(
         } else {
             raw_h
         };
-        let ink = extract_soft_ink(bgr, rect, HEADER_BG_RGB, HEADER_FG_RGB, out_w, out_h);
+        let ink = extract_soft_ink(
+            bgr,
+            pixel_rect(ui, rect),
+            HEADER_BG_RGB,
+            HEADER_FG_RGB,
+            out_w,
+            out_h,
+        );
         for &fam in &families {
             let Some((text, score)) = read_proportional_ascii(
                 &ink,
@@ -383,16 +413,19 @@ fn box_luma_mean_std(bgr: &BgrImage, x0: i32, y0: i32, x1: i32, y1: i32) -> (f64
 }
 
 /// Classify a tile slot at `(x0, y0)` into `Empty`, `Collected`, `Uncollected`, or `Borderline`.
-pub(super) fn classify_tile(bgr: &BgrImage, x0: f64, y0: f64) -> TileOwnership {
+pub(super) fn classify_tile(bgr: &BgrImage, ui: &UiTransform, x0: f64, y0: f64) -> TileOwnership {
     let bx = x0.round() as i32;
     let by = y0.round() as i32;
-    let (mean, std) = box_luma_mean_std(
-        bgr,
-        bx + ICON_BOX[0],
-        by + ICON_BOX[1],
-        bx + ICON_BOX[2],
-        by + ICON_BOX[3],
+    let [left, top, right, bottom] = pixel_rect(
+        ui,
+        [
+            bx + ICON_BOX[0],
+            by + ICON_BOX[1],
+            bx + ICON_BOX[2],
+            by + ICON_BOX[3],
+        ],
     );
+    let (mean, std) = box_luma_mean_std(bgr, left, top, right, bottom);
 
     if mean > 200.0 && std < 14.0 {
         return TileOwnership::Empty;
@@ -412,6 +445,7 @@ pub(super) fn resolve_borderline_collected(mean: f64, std: f64) -> bool {
 
 pub(super) fn extract_tile_inks(
     bgr: &BgrImage,
+    ui: &UiTransform,
     catalog: &ScanCatalog,
     x0: f64,
     y0: f64,
@@ -428,7 +462,14 @@ pub(super) fn extract_tile_inks(
         bx + REGION_BOX[0] + rw as i32 * r_scale,
         by + REGION_BOX[1] + rh as i32 * r_scale,
     ];
-    let region = extract_soft_ink(bgr, region_rect, TILE_BG_RGB, TILE_FG_RGB, rw, rh);
+    let region = extract_soft_ink(
+        bgr,
+        pixel_rect(ui, region_rect),
+        TILE_BG_RGB,
+        TILE_FG_RGB,
+        rw,
+        rh,
+    );
 
     let tw = catalog.book_mask_w;
     let th = catalog.book_mask_h;
@@ -439,7 +480,14 @@ pub(super) fn extract_tile_inks(
         bx + TITLE_BOX[0] + tw as i32 * t_scale,
         by + TITLE_BOX[1] + th as i32 * t_scale,
     ];
-    let title = extract_soft_ink(bgr, title_rect, TILE_BG_RGB, TILE_FG_RGB, tw, th);
+    let title = extract_soft_ink(
+        bgr,
+        pixel_rect(ui, title_rect),
+        TILE_BG_RGB,
+        TILE_FG_RGB,
+        tw,
+        th,
+    );
 
     TileInks { region, title }
 }
@@ -719,7 +767,11 @@ pub fn summarize_book_scores(scores: &[f64]) -> (usize, f64, f64) {
 
 /// Sample a 1D vertical luminance profile across the clean right margins of visible tile rows.
 /// Captured on page 0 where `FIRST_ROW_Y` is exact, then used to lock scrolled rows without bias.
-pub(super) fn sample_row_border_profile(bgr: &BgrImage, row_ys: &[f64]) -> Vec<f64> {
+pub(super) fn sample_row_border_profile(
+    bgr: &BgrImage,
+    ui: &UiTransform,
+    row_ys: &[f64],
+) -> Vec<f64> {
     let step = ROW_STEP as usize;
     let mut profile = vec![0.0f64; step];
     let sw = bgr.width() as i32;
@@ -733,18 +785,17 @@ pub(super) fn sample_row_border_profile(bgr: &BgrImage, row_ys: &[f64]) -> Vec<f
     let mut counts = vec![0usize; step];
 
     for &ry in row_ys {
-        let base_y = ry.round() as i32;
         for col_x in COL_XS {
-            if matches!(classify_tile(bgr, col_x, ry), TileOwnership::Empty) {
+            if matches!(classify_tile(bgr, ui, col_x, ry), TileOwnership::Empty) {
                 continue;
             }
-            let x0 = (col_x + PHASE_STRIP_DX0).round() as i32;
-            let x1 = (col_x + PHASE_STRIP_DX1).round() as i32;
+            let x0 = ui.px(col_x + PHASE_STRIP_DX0).round() as i32;
+            let x1 = ui.px(col_x + PHASE_STRIP_DX1).round() as i32;
             if x0 < 0 || x1 > sw {
                 continue;
             }
             for dy in 0..step {
-                let y = base_y + dy as i32;
+                let y = ui.py(ry + dy as f64).round() as i32;
                 if y < 0 || y >= sh {
                     continue;
                 }
@@ -778,7 +829,12 @@ pub(super) fn sample_row_border_profile(bgr: &BgrImage, row_ys: &[f64]) -> Vec<f
 
 /// Lock vertical row phase on scrolled pages by correlating the clean tile-margin profile
 /// against page 0's reference border profile.
-pub(super) fn refine_readable_phase(bgr: &BgrImage, row_ys: &[f64], ref_profile: &[f64]) -> f64 {
+pub(super) fn refine_readable_phase(
+    bgr: &BgrImage,
+    ui: &UiTransform,
+    row_ys: &[f64],
+    ref_profile: &[f64],
+) -> f64 {
     let step = ROW_STEP as usize;
     if row_ys.is_empty() || ref_profile.len() != step {
         return 0.0;
@@ -800,7 +856,7 @@ pub(super) fn refine_readable_phase(bgr: &BgrImage, row_ys: &[f64], ref_profile:
 
     refine_phase_offset(8, 0.05, |delta| {
         let shifted: Vec<f64> = row_ys.iter().map(|&ry| ry + delta).collect();
-        let cur = sample_row_border_profile(bgr, &shifted);
+        let cur = sample_row_border_profile(bgr, ui, &shifted);
         let cur_mean = cur.iter().sum::<f64>() / n;
         let mut dot = 0.0;
         let mut cur_var = 0.0;
@@ -845,7 +901,10 @@ mod tests {
             px[2] = 237;
         }
         let empty = BgrImage::from_raw(600, 220, raw.clone());
-        assert_eq!(classify_tile(&empty, 0.0, 0.0), TileOwnership::Empty);
+        assert_eq!(
+            classify_tile(&empty, &UiTransform::new(1920, 3840), 0.0, 0.0),
+            TileOwnership::Empty
+        );
 
         // Uncollected charcoal silhouette inside icon box [41..137, 34..146]
         let mut uncol_raw = raw.clone();
@@ -859,7 +918,10 @@ mod tests {
             }
         }
         let uncol = BgrImage::from_raw(600, 220, uncol_raw);
-        assert_eq!(classify_tile(&uncol, 0.0, 0.0), TileOwnership::Uncollected);
+        assert_eq!(
+            classify_tile(&uncol, &UiTransform::new(1920, 3840), 0.0, 0.0),
+            TileOwnership::Uncollected
+        );
 
         // Collected book: bright pages + darker spine/outline (high mean, high std)
         let mut col_raw = raw;
@@ -873,16 +935,20 @@ mod tests {
             }
         }
         let col = BgrImage::from_raw(600, 220, col_raw);
-        assert_eq!(classify_tile(&col, 0.0, 0.0), TileOwnership::Collected);
+        assert_eq!(
+            classify_tile(&col, &UiTransform::new(1920, 3840), 0.0, 0.0),
+            TileOwnership::Collected
+        );
     }
 
     #[test]
     fn detects_active_left_tab_by_selection_frame_borders() {
-        let mut frame = BgrImage::from_raw(260, 820, vec![60; 260 * 820 * 3]);
-        // Draw sharp bright horizontal top & bottom edges around tab 3 (cy=659 -> 591 & 725).
-        frame.fill_rect(Rect::new(50, 591, 132, 2), [170; 3]);
-        frame.fill_rect(Rect::new(50, 725, 132, 2), [170; 3]);
-        assert_eq!(detect_active_left_tab(&frame), Some(3));
+        let ui = UiTransform::new(1360, 2720);
+        let mut frame = BgrImage::from_raw(180, 580, vec![60; 180 * 580 * 3]);
+        // Native capture coordinates for the edges of the fourth tab.
+        frame.fill_rect(Rect::new(35, 419, 94, 2), [170; 3]);
+        frame.fill_rect(Rect::new(35, 514, 94, 2), [170; 3]);
+        assert_eq!(detect_active_left_tab(&frame, &ui), Some(3));
     }
 
     #[test]

@@ -3,14 +3,14 @@ use crate::features::scan::modes::courses::layout::{
     BOOK1_BADGE_BOXES, CARD_TILT_SIN, DIGIT_H_DESIGN, DIGIT_OFF_X, DIGIT_OFF_Y, DIGIT_W_DESIGN,
     INTER_COLUMN_GUTTER_X, SCRAPBOOK_X0, SCRAPBOOK_X1, SPECIAL_CARD_CENTERS,
     STAGE_DOT_PITCH_DESIGN, STORY_NUM_X0, STORY_NUM_X1, TOP_BAR_W, TOP_BAR_X0, TOP_BAR_Y0,
-    TOP_BAR_Y1, VIEWPORT_BOTTOM_Y, VIEWPORT_TOP_Y, badge_icon_geometry, column_origin_x,
+    TOP_BAR_Y1, badge_icon_geometry, column_origin_x, viewport_bottom, viewport_top,
 };
 use crate::features::scan::modes::courses::percent::{entrance_pill_box, read_theme_badge_percent};
 use crate::features::scan::shared::UiTransform;
 use crate::features::scan::shared::matcher::{IconBounds, estimate_region_vertical_bg, score_icon};
 use crate::features::scan::shared::visual::region_texture_stats;
 use crate::vision::BgrImage;
-use crate::vision::ops::downsample_bgr_to_rgb;
+use crate::vision::ops::{downsample_bgr_to_rgb, zncc_u8};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BadgeLockState {
@@ -35,14 +35,10 @@ pub(super) struct CardVisualState {
 }
 
 impl CardVisualState {
-    /// True only when the card genuinely displays an unclaimed completed stage: the top-right
-    /// reward badge is present, the card is not already marked completed without a progress pill,
-    /// and the progress pill is not an in-progress coral bar.
+    /// A matched completion stamp rules out an unclaimed stage, even under corner decorations.
     #[inline]
     pub(super) fn has_unclaimed_reward(&self) -> bool {
-        self.has_reward_pin
-            && !(self.has_checkmark && self.pill.is_none())
-            && self.pill != Some(PillKind::InProgressCoral)
+        !self.has_checkmark && self.has_reward_pin && self.pill != Some(PillKind::InProgressCoral)
     }
 }
 
@@ -147,8 +143,8 @@ pub(super) fn is_detail_screen(bgr: &BgrImage, ui: &UiTransform) -> bool {
     if bgr.is_empty() {
         return false;
     }
-    let top_y0 = VIEWPORT_TOP_Y.min(ui.design_h * 0.15) + 40.0;
-    let bot_y1 = VIEWPORT_BOTTOM_Y.min(ui.design_h - 80.0) - 40.0;
+    let top_y0 = viewport_top(ui) + 40.0;
+    let bot_y1 = viewport_bottom(ui) - 40.0;
     let top_frac = scrapbook_paper_fraction(bgr, ui, top_y0, (top_y0 + 980.0).min(bot_y1));
     let mid_frac = scrapbook_paper_fraction(bgr, ui, ui.design_h * 0.42, ui.design_h * 0.58);
     let bot_frac = scrapbook_paper_fraction(bgr, ui, (bot_y1 - 1080.0).max(top_y0), bot_y1);
@@ -413,12 +409,8 @@ pub(super) fn detect_story_headers(bgr: &BgrImage, ui: &UiTransform) -> Vec<(f64
         return Vec::new();
     }
     let step = 4.0;
-    let min_y = if ui.design_h >= 4000.0 {
-        VIEWPORT_TOP_Y
-    } else {
-        20.0
-    };
-    let max_y = VIEWPORT_BOTTOM_Y.min(ui.design_h - 40.0);
+    let min_y = viewport_top(ui);
+    let max_y = viewport_bottom(ui);
     if max_y <= min_y + 80.0 {
         return Vec::new();
     }
@@ -825,7 +817,7 @@ fn measure_card_body(
     max_bottom: f64,
     frame_paper: [f64; 3],
 ) -> CardBodyGeometry {
-    let viewport_bot = VIEWPORT_BOTTOM_Y.min(ui.design_h - 12.0);
+    let viewport_bot = viewport_bottom(ui);
     let limit_y = max_bottom.min(viewport_bot);
 
     let band_paper = |y0: f64, y1: f64| -> f64 {
@@ -958,76 +950,76 @@ fn measure_card_body(
     }
 }
 
-/// Detect the green double-ring completion checkmark stamp inside a card's detected paper body.
+// Row-major green excess, averaged in 4x4 blocks at 1360-wide capture scale.
+// Each sample covers the same design-space area regardless of capture resolution.
+const STAMP_W: usize = 34;
+const STAMP_H: usize = 26;
+const STAMP_STEP: f64 = 4.0 * 1920.0 / 1360.0;
+const STAMP: &[u8; STAMP_W * STAMP_H] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/courses/checkmark.gray"
+));
+const STAMP_MIN_SCORE: f64 = 0.65;
+
+// Stickers can cover the lower right. Exclude those pixels from both correlation
+// means and variances rather than scoring the agreement between two black fills.
+const STAMP_SAMPLES: usize = 13 * STAMP_W + 13 * 14;
+fn masked_stamp(src: &[u8], stride: usize) -> [u8; STAMP_SAMPLES] {
+    let mut samples = [0; STAMP_SAMPLES];
+    let mut offset = 0;
+    for y in 0..STAMP_H {
+        let n = if y < 13 { STAMP_W } else { 14 };
+        samples[offset..offset + n].copy_from_slice(&src[y * stride..y * stride + n]);
+        offset += n;
+    }
+    samples
+}
+
 fn detect_green_checkmark(
     bgr: &BgrImage,
     ui: &UiTransform,
     col_x: f64,
     body: &CardBodyGeometry,
 ) -> bool {
-    let viewport_bot = VIEWPORT_BOTTOM_Y.min(ui.design_h - 6.0);
-    // Step 24 design px below `body_start_y` to clear tilted olive/teal title-banner bottom edges.
-    let y0 = body.body_start_y + 24.0;
-    let y1 = body.paper_bottom_y.min(viewport_bot);
-    if y1 <= y0 + 36.0 {
+    // Search the right edge only. Leave room for the ring crossing the paper boundary.
+    const WIDTH: usize = 48;
+    let x0 = col_x + 232.0;
+    let y0 = body.body_start_y - 16.0;
+    let y1 = (body.paper_bottom_y + 28.0).min(viewport_bottom(ui));
+    let height = ((y1 - y0) / STAMP_STEP).floor() as usize;
+    if height < STAMP_H {
         return false;
     }
 
-    let paper = body.paper_rgb;
-    let paper_l = luma_f64(paper);
-    let scale = (paper_l / 240.0).clamp(0.65, 1.0);
-
-    // Search strictly inside the right-half completion stamp zone (`col_x + 245..476`) and require
-    // multi-row vertical extent plus right-side support (`>= col_x + 305`), distinguishing the
-    // ~150 px tall circular completion stamp from left-aligned horizontal progress bars.
-    let x0 = col_x + 245.0;
-    let right_split_x = col_x + 305.0;
-    let x1 = (col_x + 476.0).min(ui.design_w - 4.0);
-    let mut green_hits = 0usize;
-    let mut right_hits = 0usize;
-    let mut active_rows = 0usize;
-    let mut total = 0usize;
-
-    let mut y = y0;
-    while y < y1 {
-        let mut row_hits = 0usize;
-        let mut x = x0;
-        while x < x1 {
-            let rgb = sample_rgb_design(bgr, ui, x, y);
-            let [r, g, b] = rgb;
-            let l = luma(rgb);
-            let rel_r_drop = (paper[0] - r as f64) - (paper[1] - g as f64);
-            let rel_b_drop = (paper[2] - b as f64) - (paper[1] - g as f64);
-            if l >= paper_l * 0.35
-                && l <= paper_l * 0.88
-                && (r as f64) <= paper[0] * 0.85
-                && (g as f64 - r as f64) >= 11.0 * scale
-                && (g as f64 - b as f64) >= 15.0 * scale
-                && rel_r_drop >= 14.0 * scale
-                && rel_b_drop >= 10.0 * scale
-            {
-                green_hits += 1;
-                row_hits += 1;
-                if x >= right_split_x {
-                    right_hits += 1;
+    let mut ink = Vec::with_capacity(WIDTH * height);
+    for y in 0..height {
+        for x in 0..WIDTH {
+            let mut sum = 0u16;
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    let [r, g, b] = sample_rgb_design(
+                        bgr,
+                        ui,
+                        x0 + (x * 4 + dx) as f64 * STAMP_STEP / 4.0,
+                        y0 + (y * 4 + dy) as f64 * STAMP_STEP / 4.0,
+                    );
+                    sum += u16::from(g.saturating_sub(r.max(b)).min(40));
                 }
             }
-            total += 1;
-            x += 4.0;
+            ink.push(((sum * 6 + 8) / 16) as u8);
         }
-        if row_hits >= 2 {
-            active_rows += 1;
+    }
+
+    let reference = masked_stamp(STAMP, STAMP_W);
+    for y in 0..=height - STAMP_H {
+        for x in 0..=WIDTH - STAMP_W {
+            let patch = masked_stamp(&ink[y * WIDTH + x..], WIDTH);
+            if zncc_u8(&patch, &reference) >= STAMP_MIN_SCORE {
+                return true;
+            }
         }
-        y += 4.0;
     }
-    if total == 0 {
-        return false;
-    }
-    let frac = green_hits as f64 / total as f64;
-    green_hits >= 36
-        && right_hits * 3 >= green_hits
-        && active_rows >= 8
-        && (frac >= 0.015 || green_hits >= 60)
+    false
 }
 
 /// Detect the circular pink reward badge with its bright white center emblem in the card's
@@ -1134,7 +1126,7 @@ fn detect_progress_pill(
     let x1 = (col_x + 328.0).min(ui.design_w - 4.0);
     let margin_x0 = (col_x + 334.0).min(ui.design_w - 4.0);
     let margin_x1 = (col_x + 376.0).min(ui.design_w - 4.0);
-    let viewport_bot = VIEWPORT_BOTTOM_Y.min(ui.design_h - 12.0);
+    let viewport_bot = viewport_bottom(ui);
     let search_y0 = body.body_start_y + 20.0;
     let search_y1 = (body.paper_bottom_y - 14.0).min(viewport_bot);
     if search_y1 <= search_y0 + 48.0 || x1 <= x0 + 60.0 {
@@ -1291,7 +1283,7 @@ fn detect_active_stage_dot(
     let y0 = (pill_bottom_y - 4.0).max(4.0);
     let y1 = (pill_bottom_y + 44.0)
         .min(card_paper_bottom + 4.0)
-        .min(VIEWPORT_BOTTOM_Y)
+        .min(viewport_bottom(ui))
         .min(ui.design_h - 4.0);
     // Stay strictly inside the card interior, clear of left spine rings and right-edge stickers.
     let x0 = (col_x + 68.0).max(4.0);
@@ -1507,12 +1499,8 @@ pub(super) fn detect_column_cards(
     let x0 = col_x + 28.0;
     let x1 = (col_x + 392.0).min(ui.design_w - 4.0);
     let step = 4.0;
-    let y_min = if ui.design_h >= 4000.0 {
-        VIEWPORT_TOP_Y
-    } else {
-        60.0
-    };
-    let viewport_bot = VIEWPORT_BOTTOM_Y.min(ui.design_h - 20.0);
+    let y_min = viewport_top(ui);
+    let viewport_bot = viewport_bottom(ui);
     let y_max = viewport_bot - 60.0;
     let frame_paper = estimate_column_paper_rgb(bgr, ui, col_x, y_min, y_max);
     let frame_paper_luma = luma_f64(frame_paper);
@@ -1685,8 +1673,13 @@ pub(super) fn detect_column_cards(
 
         let body = measure_card_body(bgr, ui, col_x, cand.y_banner_bot, max_bottom, frame_paper);
         let has_checkmark = detect_green_checkmark(bgr, ui, col_x, &body);
-        let has_reward_pin = detect_reward_pin(bgr, ui, col_x, y_banner, body.paper_rgb);
-        let pill_scan = detect_progress_pill(bgr, ui, col_x, &body);
+        let has_reward_pin =
+            !has_checkmark && detect_reward_pin(bgr, ui, col_x, y_banner, body.paper_rgb);
+        let pill_scan = if has_checkmark {
+            None
+        } else {
+            detect_progress_pill(bgr, ui, col_x, &body)
+        };
 
         let mut active_dot_by_total: [Option<(u8, f64)>; 7] = [None; 7];
         if let Some(ref pill) = pill_scan {
@@ -1752,10 +1745,10 @@ pub(super) fn detect_column_cards(
 /// Resolve the completed stage `s` (`0..=total_stage`) from a card's visual state.
 pub(super) fn resolve_completed_stage(state: &CardVisualState, total_stage: u8) -> u8 {
     let total = total_stage.max(1);
-    let claimable = state.has_unclaimed_reward();
-    if state.has_checkmark && !claimable && state.pill != Some(PillKind::InProgressCoral) {
+    if state.has_checkmark {
         return total;
     }
+    let claimable = state.has_unclaimed_reward();
 
     // Require a consistent unclaimed-reward state (`has_unclaimed_reward`) for unclaimed stage
     // credit: uninitialized `0/0` locked tasks render an empty green track without a reward badge,
@@ -1798,6 +1791,47 @@ mod tests {
                 raw[o..o + 3].copy_from_slice(&bgr);
             }
         }
+    }
+
+    fn paint_stamp(raw: &mut [u8], ui: &UiTransform, left: f64, top: f64) {
+        for y in 0..STAMP_H {
+            for x in 0..STAMP_W {
+                let green = STAMP[y * STAMP_W + x] / 6;
+                if green == 0 {
+                    continue;
+                }
+                let px = |i: usize| ui.px(left + i as f64 * STAMP_STEP).round() as usize;
+                let py = |i: usize| ui.py(top + i as f64 * STAMP_STEP).round() as usize;
+                paint_box(
+                    raw,
+                    ui.width as usize,
+                    px(x),
+                    py(y),
+                    px(x + 1),
+                    py(y + 1),
+                    [192 - green, 192, 192 - green],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_mask_ignores_sticker_but_rejects_green_blocks() {
+        let ui = UiTransform::new(1360, 2720);
+        let col_x = column_origin_x(1);
+        let body = CardBodyGeometry {
+            body_start_y: 400.0,
+            paper_bottom_y: 680.0,
+            inline_photo: false,
+            paper_rgb: [244.0, 241.0, 225.0],
+        };
+        let mut raw = vec![240; 1360 * 540 * 3];
+        paint_box(&mut raw, 1360, 790, 435, 864, 478, [145, 190, 128]);
+        let block = BgrImage::from_raw(1360, 540, raw.clone());
+        assert!(!detect_green_checkmark(&block, &ui, col_x, &body));
+        paint_stamp(&mut raw, &ui, col_x + 264.0, 530.0);
+        let occluded = BgrImage::from_raw(1360, 540, raw);
+        assert!(detect_green_checkmark(&occluded, &ui, col_x, &body));
     }
 
     fn stamp_digits(
@@ -2035,16 +2069,7 @@ mod tests {
             [243, 232, 208],
         );
 
-        // Alpha-blended green checkmark (`#A3BA8E` -> `#BED0AA` ring edge) centered around `col_x + 342`.
-        paint_box(
-            &mut raw,
-            w,
-            (col_x + 305.0) as usize,
-            (y_banner + 220.0) as usize,
-            (col_x + 375.0) as usize,
-            (y_banner + 275.0) as usize,
-            [190, 208, 170],
-        );
+        paint_stamp(&mut raw, &ui, col_x + 250.0, y_banner + 184.0);
 
         let img = BgrImage::from_raw(w, h, raw);
         let body_std = measure_card_body(
@@ -2185,6 +2210,13 @@ mod tests {
         };
         assert_eq!(resolve_completed_stage(&completed, 1), 1);
         assert_eq!(resolve_completed_stage(&completed, 5), 5);
+        let stamped_with_clutter = CardVisualState {
+            has_reward_pin: true,
+            pill: Some(PillKind::InProgressCoral),
+            ..completed
+        };
+        assert_eq!(resolve_completed_stage(&stamped_with_clutter, 1), 1);
+        assert!(!stamped_with_clutter.has_unclaimed_reward());
 
         let claimable_multi = CardVisualState {
             has_checkmark: false,
@@ -2323,7 +2355,7 @@ mod tests {
         );
 
         // Card title banner (`y_banner..y_banner + 68`) and right-shifted green completion stamp
-        // (`col_x + 392..458`, matching the newer book layouts).
+        // in the newer book layouts.
         paint_box(
             &mut raw,
             w,
@@ -2333,15 +2365,7 @@ mod tests {
             (y_banner + 68.0) as usize,
             [92, 112, 140],
         );
-        paint_box(
-            &mut raw,
-            w,
-            (col_x + 392.0) as usize,
-            (y_banner + 235.0) as usize,
-            (col_x + 458.0) as usize,
-            (y_banner + 292.0) as usize,
-            [178, 204, 158],
-        );
+        paint_stamp(&mut raw, &ui, col_x + 288.0, y_banner + 165.0);
 
         // Non-digit decorative banner/illustration tucked closely below the card (`y_banner + 330..410`),
         // which must not clip the card body or completion stamp above it.
@@ -2491,15 +2515,7 @@ mod tests {
             (y2 + 56.0) as usize,
             [254, 239, 211],
         );
-        paint_box(
-            &mut raw,
-            w,
-            (col_x + 392.0) as usize,
-            (y2 + 235.0) as usize,
-            (col_x + 458.0) as usize,
-            (y2 + 292.0) as usize,
-            [168, 194, 146],
-        );
+        paint_stamp(&mut raw, &ui, col_x + 288.0, y2 + 165.0);
 
         // Standalone decorative framed photo below Card 2 (no `#NNN` digits, pink region inside)
         // must NOT be emitted as a playable card.

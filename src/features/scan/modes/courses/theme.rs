@@ -1,5 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::core::{Error, error, with_detail};
 use crate::features::catalog::{
@@ -8,8 +9,8 @@ use crate::features::catalog::{
 use crate::features::scan::capture::{self, Frame};
 use crate::features::scan::context::ScanContext;
 use crate::features::scan::modes::courses::layout::{
-    MAX_THEME_SCROLLS, PARK_X, PARK_Y, SCRAPBOOK_X0, SCRAPBOOK_X1, VIEWPORT_BOTTOM_Y,
-    VIEWPORT_TOP_Y, scrapbook_scroll_bounds,
+    MAX_THEME_SCROLLS, PARK_X, PARK_Y, SCRAPBOOK_X0, SCRAPBOOK_X1, column_origin_x,
+    scrapbook_scroll_bounds, viewport_bottom, viewport_top,
 };
 use crate::features::scan::modes::courses::percent::ScannedCourseTask;
 use crate::features::scan::modes::courses::vision::{
@@ -19,9 +20,10 @@ use crate::features::scan::modes::courses::vision::{
 use crate::features::scan::shared::UiTransform;
 use crate::features::scan::shared::visual::{measure_vertical_shift, region_diff_fraction};
 use crate::features::window;
-use crate::vision::BgrImage;
+use crate::vision::{BgrImage, Rect};
 
 struct ObservedCourseCard {
+    preview: Option<BgrImage>,
     column: u8,
     virtual_y: f64,
     digit_scores: [[f64; 10]; 3],
@@ -42,6 +44,7 @@ impl ObservedCourseCard {
             }
         }
         Self {
+            preview: None,
             column: card.column,
             virtual_y,
             digit_scores: card.digit_scores,
@@ -84,15 +87,19 @@ impl ObservedCourseCard {
     }
 
     fn finalized_state(&self) -> CardVisualState {
+        // A clear stamp on any page is conclusive; the overlap may be faded or clipped.
+        if self.checkmark_votes > 0 {
+            return CardVisualState {
+                has_checkmark: true,
+                has_reward_pin: false,
+                pill: None,
+                active_dot_by_total: [None; 7],
+            };
+        }
         let majority = self.frames.div_ceil(2);
-        let has_checkmark = self.checkmark_votes >= majority;
         let has_reward_pin = self.reward_votes >= majority;
         let pill_votes = self.green_pill_votes + self.coral_pill_votes;
-        let unanimous_completed_no_reward =
-            self.frames >= 2 && self.checkmark_votes == self.frames && self.reward_votes == 0;
-        let pill = if pill_votes < majority
-            || (unanimous_completed_no_reward && pill_votes * 2 <= self.frames)
-        {
+        let pill = if pill_votes < majority {
             None
         } else if self.green_pill_votes >= self.coral_pill_votes {
             Some(PillKind::ClaimableGreen)
@@ -128,7 +135,7 @@ impl ObservedCourseCard {
         }
 
         CardVisualState {
-            has_checkmark,
+            has_checkmark: false,
             has_reward_pin,
             pill,
             active_dot_by_total,
@@ -376,24 +383,37 @@ fn scroll_scrapbook_once(
 
     let strip_x = ui.px(SCRAPBOOK_X0 + 80.0).round() as i32;
     let strip_w = ui.px(SCRAPBOOK_X1 - SCRAPBOOK_X0 - 160.0).round() as i32;
-    let view_bot = VIEWPORT_BOTTOM_Y.min(ui.design_h - 120.0);
-    // Keep all three correlation strips strictly inside the 0.9x list container (`339..7341`)
-    // so after a ~4200 design-px scroll they land cleanly inside `1250..2950` (`>> 360`).
-    let low_y = ui.py(view_bot - 1040.0).round() as i32;
-    let low_h = ui.py(860.0).round() as i32;
-    let primary_y = ui.py(view_bot - 1880.0).round() as i32;
-    let primary_h = ui.py(950.0).round() as i32;
-    let fb_y = ui.py(view_bot - 2780.0).round() as i32;
-    let fb_h = ui.py(950.0).round() as i32;
-    let min_y = ui.py(VIEWPORT_TOP_Y + 16.0).round() as i32;
+    let view_bot = viewport_bottom(ui);
+    // All three strips must still be visible above the lower fade after a full step.
+    let strip_h = ui.py(480.0).round() as i32;
+    let primary_y = ui.py(view_bot - 960.0).round() as i32;
+    let low_y = ui.py(view_bot - 760.0).round() as i32;
+    let fb_y = ui.py(view_bot - 1160.0).round() as i32;
+    let min_y = ui.py(viewport_top(ui) + 16.0).round() as i32;
+    let row_step_px = ui.py(180.0).round() as i32;
 
     let measure_strips = |cand_bgr: &BgrImage| {
         let mut best = measure_vertical_shift(
-            prev_bgr, cand_bgr, strip_x, primary_y, strip_w, primary_h, min_y, 180,
+            prev_bgr,
+            cand_bgr,
+            strip_x,
+            primary_y,
+            strip_w,
+            strip_h,
+            min_y,
+            row_step_px,
         );
-        for (sy, sh) in [(low_y, low_h), (fb_y, fb_h)] {
-            let alt =
-                measure_vertical_shift(prev_bgr, cand_bgr, strip_x, sy, strip_w, sh, min_y, 180);
+        for sy in [low_y, fb_y] {
+            let alt = measure_vertical_shift(
+                prev_bgr,
+                cand_bgr,
+                strip_x,
+                sy,
+                strip_w,
+                strip_h,
+                min_y,
+                row_step_px,
+            );
             if alt.disp_px > 3.0 && (best.disp_px <= 3.0 || alt.score > best.score) {
                 best = alt;
             }
@@ -424,9 +444,9 @@ fn scroll_scrapbook_once(
             ui,
             [
                 SCRAPBOOK_X0 + 40.0,
-                VIEWPORT_TOP_Y + 40.0,
+                viewport_top(ui) + 40.0,
                 SCRAPBOOK_X1 - SCRAPBOOK_X0 - 80.0,
-                view_bot - VIEWPORT_TOP_Y - 80.0,
+                view_bot - viewport_top(ui) - 80.0,
             ],
             24,
         );
@@ -450,6 +470,56 @@ fn scroll_scrapbook_once(
 pub(super) struct ThemeScanOutcome {
     pub entries: Vec<ScannedCourseTask>,
     pub unbound_progressed: usize,
+    pub stage_summary: String,
+    pub stage_images: Vec<BgrImage>,
+}
+
+/// Row-major in trace order. Keep the UID mask in the footer, outside the cards.
+pub(super) fn stage_sheet(images: &[BgrImage]) -> Option<BgrImage> {
+    let cell_w = images.first()?.width() + 8;
+    let cell_h = images.iter().map(BgrImage::height).max()? + 8;
+    let cols = images.len().min(4);
+    let width = cols * cell_w;
+    let height = images.len().div_ceil(cols) * cell_h + 64;
+    let mut pixels = vec![0; width * height * 3];
+    for (i, img) in images.iter().enumerate() {
+        let x = i % cols * cell_w;
+        let y = i / cols * cell_h;
+        for (dy, row) in img.as_bytes().chunks_exact(img.width() * 3).enumerate() {
+            let start = ((y + dy) * width + x) * 3;
+            pixels[start..start + row.len()].copy_from_slice(row);
+        }
+    }
+    Some(BgrImage::from_raw(width, height, pixels))
+}
+
+struct PageDetection {
+    cards: Vec<DetectedCard>,
+    headers: Vec<(f64, f64)>,
+    elapsed: Duration,
+}
+
+fn detect_page(
+    bgr: &BgrImage,
+    ui: &UiTransform,
+    catalog: &ScanCatalog,
+    digit_family: u8,
+    stop: &AtomicBool,
+) -> Option<PageDetection> {
+    let started = Instant::now();
+    let mut cards = Vec::new();
+    for column in [1, 2] {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        cards.extend(detect_column_cards(bgr, ui, catalog, column, digit_family));
+    }
+    let headers = detect_story_headers(bgr, ui);
+    Some(PageDetection {
+        cards,
+        headers,
+        elapsed: started.elapsed(),
+    })
 }
 
 /// Scroll a single theme scrapbook detail screen from top to bottom and return
@@ -469,32 +539,66 @@ pub(super) fn scan_theme(
     let mut observed: Vec<ObservedCourseCard> = Vec::new();
     let mut pixels_per_notch = 0.0f64;
     let mut last_disp_design = 0.0f64;
-    // Defer cards near the bottom clip/fade zone (`y_banner > 6261`) while scrolling so tall
-    // featured photo cards never lose their lower body inside the bottom fade mask; commit them
-    // only once scrolling reaches the true bottom of the theme.
-    let unclipped_banner_limit = if ui.design_h >= 4000.0 {
-        (VIEWPORT_BOTTOM_Y - 1080.0).max(ui.design_h * 0.65)
-    } else {
-        (VIEWPORT_BOTTOM_Y - 260.0).max(ui.design_h * 0.72)
-    };
+    let view_height = viewport_bottom(ui) - viewport_top(ui);
+    let fade = view_height * 0.075;
+    let clear_top = viewport_top(ui) + fade;
+    // Keep a tall card body clear of the fade and re-read the seam on the next page.
+    let unclipped_banner_limit = viewport_bottom(ui) - fade - 600.0;
+    let target_design_step = unclipped_banner_limit - clear_top - 480.0;
+    let control = ctx.control.clone();
 
-    // Wait one extra frame if the initial view has not finished populating its cards yet.
     for scroll_idx in 0..=MAX_THEME_SCROLLS {
         ctx.check_window()?;
+        let page_start = Instant::now();
+        let notches = if pixels_per_notch > 0.0 {
+            (ui.py(target_design_step) / pixels_per_notch)
+                .floor()
+                .clamp(1.0, window::MAX_WHEEL_NOTCHES as f64) as i32
+        } else {
+            3
+        };
 
-        let mut left_cards = detect_column_cards(&frame.bgr, ui, catalog, 1, book.digit_family);
-        let mut right_cards = detect_column_cards(&frame.bgr, ui, catalog, 2, book.digit_family);
-        if scroll_idx == 0
-            && left_cards.is_empty()
-            && right_cards.is_empty()
-            && let Some(fresh) = ctx.capture_fresh_frame(380)?
-        {
-            frame = fresh;
-            left_cards = detect_column_cards(&frame.bgr, ui, catalog, 1, book.digit_family);
-            right_cards = detect_column_cards(&frame.bgr, ui, catalog, 2, book.digit_family);
-        }
-
-        let headers = detect_story_headers(&frame.bgr, ui);
+        let detect = |image: &BgrImage| {
+            detect_page(image, ui, catalog, book.digit_family, &control.stop)
+                .ok_or_else(|| error("scan.stopped"))
+        };
+        // An empty first page can still be loading. Never scroll past it before the retry.
+        let (page, next, scroll_time) = if scroll_idx == 0 {
+            let mut page = detect(&frame.bgr)?;
+            if page.cards.is_empty()
+                && let Some(fresh) = ctx.capture_fresh_frame(380)?
+            {
+                frame = fresh;
+                let retry = detect(&frame.bgr)?;
+                let elapsed = page.elapsed + retry.elapsed;
+                page = PageDetection { elapsed, ..retry };
+            }
+            let start = Instant::now();
+            let next = scroll_scrapbook_once(ctx, ui, &frame.bgr, notches)?;
+            (page, next, start.elapsed())
+        } else {
+            // Borrow the same immutable frame for recognition and displacement measurement.
+            // Join even on scroll failure; no work can outlive the page or the theme.
+            thread::scope(|scope| -> Result<_, Error> {
+                let worker = scope.spawn(|| detect(&frame.bgr));
+                let start = Instant::now();
+                let next = scroll_scrapbook_once(ctx, ui, &frame.bgr, notches);
+                let elapsed = start.elapsed();
+                let page = worker.join().map_err(|_| {
+                    with_detail(
+                        error("error.scan.interrupted"),
+                        "courses page detection panicked",
+                    )
+                })??;
+                Ok((page, next?, elapsed))
+            })?
+        };
+        ctx.check_window()?;
+        let PageDetection {
+            cards,
+            headers,
+            elapsed,
+        } = page;
         for (hy, hconf) in headers {
             let vy = virtual_y_offset + hy;
             if let Some(existing) = story_headers
@@ -509,74 +613,78 @@ pub(super) fn scan_theme(
             }
         }
 
-        // Skip cards sitting inside the scrolled top fade zone (`y < 860`) when already captured
+        // Skip cards inside the scrolled top fade when already captured
         // cleanly below `unclipped_banner_limit` on the preceding page.
         let min_accept_y = if scroll_idx == 0 {
             0.0
         } else {
-            (unclipped_banner_limit - last_disp_design - 120.0).clamp(0.0, 860.0)
+            (unclipped_banner_limit - last_disp_design - 120.0).clamp(0.0, clear_top)
         };
-        let all_cards: Vec<DetectedCard> = left_cards.into_iter().chain(right_cards).collect();
         let mut merged_or_added = 0usize;
-        let mut bottom_deferred = Vec::new();
-        for card in all_cards {
+        // Only the confirmed final page has no subsequent view of its lower band.
+        for card in cards {
             if card.y_banner < min_accept_y {
                 continue;
             }
-            if card.y_banner > unclipped_banner_limit {
-                bottom_deferred.push(card);
+            if next.is_some() && card.y_banner > unclipped_banner_limit {
                 continue;
             }
             let vy = virtual_y_offset + card.y_banner;
+            // Stage counts are only known after story alignment. Keep a crop, not the page.
+            let preview = if !card.state.has_checkmark {
+                let x = ui.px(column_origin_x(card.column) - 24.0).round() as i32;
+                let y = ui.py(card.y_banner - 100.0).round().max(0.0) as i32;
+                let h = (ui.py(700.0).round() as i32).min(ui.height - y);
+                Some(
+                    frame
+                        .bgr
+                        .crop(Rect::new(x, y, ui.px(512.0).round() as i32, h)),
+                )
+            } else {
+                None
+            };
             if let Some(existing) = observed
                 .iter_mut()
                 .find(|c| c.column == card.column && (c.virtual_y - vy).abs() <= 95.0)
             {
+                if preview.is_some() && existing.preview.is_none() {
+                    existing.preview = preview;
+                }
                 existing.merge(card, vy);
             } else {
-                observed.push(ObservedCourseCard::from_detected(card, vy));
+                let mut observed_card = ObservedCourseCard::from_detected(card, vy);
+                observed_card.preview = preview;
+                observed.push(observed_card);
                 merged_or_added += 1;
             }
         }
 
         ctx.trace.log(format!(
-            "  course ach={} theme={} p={scroll_idx} vy={virtual_y_offset:.0} headers={} obs={} (+{merged_or_added})",
+            "  course ach={} theme={} p={scroll_idx} vy={virtual_y_offset:.0} headers={} obs={} (+{merged_or_added}) detect_ms={} scroll_ms={} page_ms={}",
             book.ach_id,
             theme.obfs_theme_id,
             story_headers.len(),
             observed.len(),
+            elapsed.as_millis(),
+            scroll_time.as_millis(),
+            page_start.elapsed().as_millis(),
         ));
 
-        let target_design_step = 4000.0f64.min((ui.design_h - 2400.0).max(2000.0));
-        let notches = if pixels_per_notch > 0.0 {
-            ((target_design_step * ui.scale) / pixels_per_notch)
-                .floor()
-                .clamp(1.0, window::MAX_WHEEL_NOTCHES as f64) as i32
-        } else {
-            6
-        };
-
-        let Some((next_frame, disp_px, shift_score)) =
-            scroll_scrapbook_once(ctx, ui, &frame.bgr, notches)?
-        else {
-            // Reached list bottom: commit any cards sitting in the bottom band of the final view.
-            for card in bottom_deferred {
-                let vy = virtual_y_offset + card.y_banner;
-                if let Some(existing) = observed
-                    .iter_mut()
-                    .find(|c| c.column == card.column && (c.virtual_y - vy).abs() <= 95.0)
-                {
-                    existing.merge(card, vy);
-                } else {
-                    observed.push(ObservedCourseCard::from_detected(card, vy));
-                }
-            }
+        let Some((next_frame, disp_px, shift_score)) = next else {
             break;
         };
         if scroll_idx == MAX_THEME_SCROLLS {
             return Err(with_detail(
                 error("error.scan.interrupted"),
                 "courses theme scroll limit",
+            ));
+        }
+
+        // Do not silently skip a band if a wheel burst exceeds the usable overlap.
+        if disp_px / ui.scale > unclipped_banner_limit - viewport_top(ui) {
+            return Err(with_detail(
+                error("error.scan.interrupted"),
+                format!("courses scroll lost overlap: displacement={disp_px:.1}px"),
             ));
         }
 
@@ -596,6 +704,7 @@ pub(super) fn scan_theme(
 
     let buckets = assign_cards_to_stories(&observed, &story_headers, &theme.stories);
     let mut results: Vec<ScannedCourseTask> = Vec::new();
+    let mut candidates = Vec::new();
     let mut bound_cards = 0usize;
     let mut unbound_progressed = 0usize;
 
@@ -651,17 +760,46 @@ pub(super) fn scan_theme(
                 let multi_progressed = !st.has_checkmark
                     && !claimable
                     && (2..=5u8).all(|ts| resolve_completed_stage(&st, ts) > 0);
-                if (st.has_checkmark && st.pill != Some(PillKind::InProgressCoral))
-                    || claimable
-                    || multi_progressed
-                {
+                if st.has_checkmark || claimable || multi_progressed {
                     unbound_progressed += 1;
                 }
             }
             bound_cards += pairs.len();
             for (ci, ti) in pairs {
                 let state = col_cards[ci].finalized_state();
-                let stage = resolve_completed_stage(&state, col_tasks[ti].total_stage);
+                let task = col_tasks[ti];
+                let total = task.total_stage;
+                let stage = resolve_completed_stage(&state, total);
+                let dot = state
+                    .active_dot_by_total
+                    .get(total as usize)
+                    .copied()
+                    .flatten();
+                // Missing dots can silently turn partial progress into zero.
+                let partial = total > 1 && stage < total;
+                if stage == 0 || partial || state.has_reward_pin {
+                    let priority = if partial && dot.is_none() {
+                        0
+                    } else if partial || state.has_reward_pin {
+                        1
+                    } else {
+                        2
+                    };
+                    let dot =
+                        dot.map_or_else(|| "-".to_string(), |(k, score)| format!("{k}@{score:.2}"));
+                    candidates.push((
+                        priority,
+                        format!(
+                            "s{}#{:03}={stage}/{total} dot={dot} ck={} pin={}{}",
+                            story_idx + 1,
+                            task.display_index,
+                            state.has_checkmark as u8,
+                            state.has_reward_pin as u8,
+                            if task.is_full_hidden { " hidden" } else { "" },
+                        ),
+                        col_cards[ci].preview.as_ref(),
+                    ));
+                }
                 if stage > 0 {
                     let claimed = if state.has_unclaimed_reward() {
                         stage.saturating_sub(1)
@@ -689,9 +827,22 @@ pub(super) fn scan_theme(
         results.len(),
     ));
 
+    candidates.sort_by_key(|(priority, _, _)| *priority);
+    let count = candidates.len();
+    let stage_images = candidates
+        .iter()
+        .filter_map(|(_, _, img)| img.cloned())
+        .collect();
+    let details = candidates
+        .into_iter()
+        .take(4)
+        .map(|(_, text, _)| text)
+        .collect::<Vec<_>>();
     Ok(ThemeScanOutcome {
         entries: results,
         unbound_progressed,
+        stage_summary: format!("candidates={count} [{}]", details.join("; ")),
+        stage_images,
     })
 }
 
@@ -705,6 +856,7 @@ mod tests {
         digit_scores[1][((display_index / 10) % 10) as usize] = 0.90;
         digit_scores[2][(display_index % 10) as usize] = 0.90;
         ObservedCourseCard {
+            preview: None,
             column: col,
             virtual_y: vy,
             digit_scores,
@@ -783,6 +935,13 @@ mod tests {
 
     #[test]
     fn pill_voting_requires_majority_and_preserves_unanimous_checkmark() {
+        let mut overlap = mk_card(1, 500.0, 8);
+        overlap.frames = 3;
+        overlap.coral_pill_votes = 2;
+        let stamped = overlap.finalized_state();
+        assert_eq!(resolve_completed_stage(&stamped, 1), 1);
+        assert_eq!(stamped.pill, None);
+
         // 2 clean completed frames + 1 noisy coral-pill frame must stay completed (`pill = None`).
         let mut c3 = mk_card(2, 1000.0, 7);
         c3.frames = 3;
