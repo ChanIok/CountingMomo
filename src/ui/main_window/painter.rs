@@ -75,6 +75,30 @@ fn draw_prompt_title(
     );
 }
 
+fn draw_wrapped(
+    state: &AppState,
+    target: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    text: &str,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let width = (rect.right - rect.left).max(1.0);
+    let Some((layout, _)) = drawing::wrapped_text_layout(state, text, width, size) else {
+        return;
+    };
+    if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&color, None) } {
+        unsafe {
+            target.DrawTextLayout(
+                point_f(rect.left, rect.top),
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+}
+
 fn draw_wrapped_centered(
     state: &AppState,
     target: &ID2D1DeviceContext,
@@ -1018,9 +1042,7 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                         &colors,
                                     );
 
-                                    if layout.summary_card.right > layout.summary_card.left {
-                                        let card = layout.summary_card;
-                                        drawing::fill(target, card, colors.sub, radius::CONTAINER);
+                                    if layout.staging_hint.right > layout.staging_hint.left {
                                         let hint_key =
                                             if view.ready_collection_count >= ScanMode::COUNT {
                                                 "bundle.staging_complete"
@@ -1028,20 +1050,13 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                                 "bundle.staging_hint"
                                             };
                                         let hint = i18n::tr(state, hint_key);
-                                        drawing::text_single_line(
+                                        draw_wrapped(
                                             state,
                                             target,
+                                            layout.staging_hint,
                                             &hint,
-                                            rect_f(
-                                                card.left + 14.0,
-                                                card.top,
-                                                card.right - 14.0,
-                                                card.bottom,
-                                            ),
                                             12.0,
                                             colors.muted,
-                                            Alignment::Leading,
-                                            DEFAULT_FONT,
                                         );
                                     }
 
@@ -1052,24 +1067,14 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                             colors.warn_bg,
                                             radius::CONTAINER,
                                         );
-                                        let rect = layout.warning_text;
-                                        if let Some((text, _)) = drawing::wrapped_text_layout(
+                                        draw_wrapped(
                                             state,
+                                            target,
+                                            layout.warning_text,
                                             &view.warning,
-                                            rect.right - rect.left,
                                             WARNING_FONT_SIZE,
-                                        ) && let Ok(brush) = unsafe {
-                                            target.CreateSolidColorBrush(&colors.warn_fg, None)
-                                        } {
-                                            unsafe {
-                                                target.DrawTextLayout(
-                                                    point_f(rect.left, rect.top),
-                                                    &text,
-                                                    &brush,
-                                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                                );
-                                            }
-                                        }
+                                            colors.warn_fg,
+                                        );
                                     }
                                 }
                                 _ => {

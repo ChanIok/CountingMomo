@@ -52,7 +52,7 @@ pub struct Layout {
     pub mode_tip: D2D_RECT_F,
     pub metric_left: D2D_RECT_F,
     pub metric_right: D2D_RECT_F,
-    pub summary_card: D2D_RECT_F,
+    pub staging_hint: D2D_RECT_F,
     pub warning_strip: D2D_RECT_F,
     pub warning_text: D2D_RECT_F,
     pub warning_diag: D2D_RECT_F,
@@ -376,7 +376,8 @@ fn measure_main(
                     !view.notice.is_empty(),
                 );
             } else if view.ready_collection_count > 0 {
-                layout.summary_card = rect_f(inner_l, card_b + 12.0, inner_r, card_b + 50.0);
+                layout.staging_hint =
+                    rect_f(inner_l, card_b + 14.0, inner_r, layout.notice.top - 8.0);
             }
 
             let gap = 10.0;
@@ -715,6 +716,10 @@ mod tests {
             );
             assert!(layout.header_left.right < layout.clear_mode.left);
             assert!(layout.clear_mode.right < layout.details.left);
+            assert!(layout.metric_left.bottom < layout.staging_hint.top);
+            assert!(layout.staging_hint.bottom < layout.notice.top);
+            assert_eq!(layout.staging_hint.left, layout.metric_left.left);
+            assert_eq!(layout.staging_hint.right, layout.metric_right.right);
             assert!(layout.save.right < layout.secondary.left);
             assert!(layout.secondary.right < layout.primary.left);
             assert_eq!(layout.nav_copy.right, 0.0);
