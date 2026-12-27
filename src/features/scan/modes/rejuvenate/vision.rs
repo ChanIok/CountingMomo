@@ -603,12 +603,7 @@ mod tests {
             q_h: 1,
             digits: std::array::from_fn(|i| digits[i].to_vec()),
             make_question: vec![0],
-            icon_pool: Vec::new(),
-            rejuv_categories: Vec::new(),
-            suits: Vec::new(),
-            rare_pieces: Vec::new(),
-            aromas: Vec::new(),
-            momo_cloaks: Vec::new(),
+            ..Default::default()
         };
 
         let ui = UiTransform::new(1920, 1080);

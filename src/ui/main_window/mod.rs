@@ -32,15 +32,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, KillTimer, LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MINMAXINFO,
     MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SIZE_MINIMIZED, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WHEEL_DELTA,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENTERMENULOOP, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE,
+    WHEEL_DELTA, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ENTERMENULOOP,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -73,6 +74,13 @@ pub enum Page {
     Details,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CopiedTarget {
+    #[default]
+    None,
+    Bundle,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
     pub page: Page,
@@ -99,11 +107,14 @@ pub struct View {
     pub summary_count: i32,
     pub total: i32,
     pub owned: i32,
+    pub courses_stages: i32,
     pub elapsed: i64,
     pub completed_seconds: f64,
     pub has_success: bool,
     pub diagnostic: bool,
-    pub copied: bool,
+    pub mode_ready: [bool; scan::ScanMode::COUNT],
+    pub ready_collection_count: usize,
+    pub copied_bundle: bool,
     pub game_running: bool,
     pub catalog_status: catalog::CatalogStatus,
     pub catalog_checking: bool,
@@ -121,7 +132,7 @@ pub struct View {
 pub struct State {
     pub notice: Error,
     pub notice_until: Option<Instant>,
-    pub copied_mode: Option<scan::ScanMode>,
+    pub copied: CopiedTarget,
     pub closing: bool,
     pub hwnd: HWND,
     active: bool,
@@ -150,12 +161,18 @@ pub struct State {
     pub catalog_status: catalog::CatalogStatus,
 }
 
+impl State {
+    pub fn is_copied_for(&self, _mode: scan::ScanMode) -> bool {
+        self.copied == CopiedTarget::Bundle
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
             notice: Error::default(),
             notice_until: None,
-            copied_mode: None,
+            copied: CopiedTarget::None,
             closing: false,
             hwnd: HWND::default(),
             active: false,
@@ -297,12 +314,29 @@ fn record_stop_key(state: &AppState, message: u32, key: WPARAM, flags: LPARAM) -
 
 fn expire_feedback(state: &AppState) {
     let mut mw = state.main_window.borrow_mut();
-    if (!mw.notice.is_empty() || mw.copied_mode.is_some())
+    if (!mw.notice.is_empty() || mw.copied != CopiedTarget::None)
         && mw.notice_until.is_some_and(|until| Instant::now() >= until)
     {
         mw.notice = Error::default();
-        mw.copied_mode = None;
+        mw.copied = CopiedTarget::None;
     }
+}
+
+pub fn category_label(state: &AppState, id: &str) -> String {
+    let key = format!("category.{id}");
+    if i18n::has_key(&key) {
+        return i18n::tr(state, &key);
+    }
+    if let Some(num) = id.strip_prefix("course_ach_") {
+        return i18n::tr_with(state, "category.course_fallback", vec![arg(num)]);
+    }
+    if let Some(num) = id.strip_prefix("readable_prov_") {
+        return i18n::tr_with(state, "category.readable_fallback", vec![arg(num)]);
+    }
+    if id.strip_prefix("record_album_").is_some() {
+        return i18n::tr(state, "category.record_fallback");
+    }
+    id.to_string()
 }
 
 fn build_view(state: &AppState) -> View {
@@ -402,7 +436,7 @@ fn build_view(state: &AppState) -> View {
         category: if scan.progress.category.is_empty() {
             String::new()
         } else {
-            i18n::tr(state, &format!("category.{}", scan.progress.category))
+            category_label(state, &scan.progress.category)
         },
         completed_categories: scan.progress.completed_categories,
         planned_categories: scan.progress.planned_categories,
@@ -442,11 +476,14 @@ fn build_view(state: &AppState) -> View {
         summary_count: 0,
         total: 0,
         owned: 0,
+        courses_stages: 0,
         elapsed: 0,
         completed_seconds: 0.0,
         has_success: mode_outcome.is_some(),
         diagnostic: !scan.diagnostic.as_os_str().is_empty(),
-        copied: mw.copied_mode == Some(scan.mode),
+        mode_ready: res.ready_flags(),
+        ready_collection_count: res.ready_collection_count(),
+        copied_bundle: mw.copied == CopiedTarget::Bundle,
         game_running,
         catalog_status: mw.catalog_status.clone(),
         catalog_checking: updater.checking,
@@ -477,6 +514,31 @@ fn build_view(state: &AppState) -> View {
         for summary in &last.summaries {
             view.total += summary.count;
             view.owned += summary.owned;
+        }
+        if view.total == 0 {
+            match &last.export {
+                result::ExportData::Sketches(items) => {
+                    view.owned = items.len() as i32;
+                    view.total = items.len() as i32;
+                }
+                result::ExportData::Levels(map) => {
+                    view.owned = map.values().filter(|&&lvl| lvl > 0).count() as i32;
+                    view.total = map.len() as i32;
+                }
+                result::ExportData::Courses(map) => {
+                    view.owned = map.len() as i32;
+                    view.courses_stages = map.values().map(|&v| i32::from(v)).sum();
+                }
+                result::ExportData::Readables(items) => {
+                    view.owned = items.len() as i32;
+                    view.total = items.len() as i32;
+                }
+                result::ExportData::Records(items) => {
+                    view.owned = items.len() as i32;
+                    view.total = items.len() as i32;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -558,21 +620,27 @@ fn command(state: &AppState, id: Action) {
             return;
         }
         Action::Primary => {
-            let phase = state.scan.borrow().phase;
             if scan::running(state) {
                 scan::stop(state);
-            } else if phase == scan::Phase::Completed {
-                result::copy(state);
             } else {
                 scan::start(state);
             }
         }
         Action::Secondary => {
-            if state.scan.borrow().phase == scan::Phase::Completed {
-                scan::start(state);
-            } else {
-                result::copy(state);
-            }
+            scan::start(state);
+        }
+        Action::CopyBundle => {
+            result::copy_bundle(state);
+        }
+        Action::SaveBundle => {
+            result::save_bundle(state);
+        }
+        Action::ClearMode => {
+            let mode = state.scan.borrow().mode;
+            result::clear_mode(state, mode);
+        }
+        Action::ClearAllCollections => {
+            result::clear_all_collections(state);
         }
         Action::Settings => {
             state.main_window.borrow_mut().page = Page::Settings;
@@ -596,9 +664,6 @@ fn command(state: &AppState, id: Action) {
         }
         Action::Diagnostic => {
             scan::open_diagnostic(state);
-        }
-        Action::Save => {
-            result::save(state);
         }
         Action::SetTheme(choice) => {
             if let Err(err) = settings::set_theme(state, choice.as_str()) {
@@ -737,7 +802,7 @@ fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
 
     match message {
         WM_NCCALCSIZE => {
-            // Remove the OS caption bar so DirectComposition owns the full 544x368 surface.
+            // Remove the OS caption bar so DirectComposition owns the full window surface.
             if wparam.0 != 0 {
                 LRESULT(0)
             } else {
@@ -1349,6 +1414,7 @@ pub fn refresh(state: &AppState) {
                 || (!next.warning.is_empty()
                     && mw.view.notice.is_empty() != next.notice.is_empty())
                 || mw.view.summary_count != next.summary_count
+                || mw.view.ready_collection_count != next.ready_collection_count
                 || mw.view.language_label != next.language_label
                 || mw.view.app_update_available.is_some() != next.app_update_available.is_some()
                 || mw.view.app_updating != next.app_updating
@@ -1494,12 +1560,40 @@ pub fn activate_existing() -> Result<(), Error> {
 
 pub fn show(state: &AppState) {
     let hwnd = state.main_window.borrow().hwnd;
+    if hwnd.0.is_null() {
+        return;
+    }
     let cmd = if unsafe { IsIconic(hwnd) }.as_bool() {
         SW_RESTORE
     } else {
         SW_SHOW
     };
     let _ = unsafe { ShowWindow(hwnd, cmd) };
+    // Lift above the game window even when Windows foreground lock blocks focus transfer.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        )
+    };
+    if !state.settings.borrow().values.always_on_top {
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+        };
+    }
     let _ = unsafe { SetForegroundWindow(hwnd) };
     refresh(state);
 }
@@ -1532,7 +1626,7 @@ pub fn update_language(state: &AppState) {
 pub fn notify(state: &AppState, msg: Error) {
     {
         let mut mw = state.main_window.borrow_mut();
-        mw.copied_mode = None;
+        mw.copied = CopiedTarget::None;
         mw.notice = msg;
         mw.notice_until = Some(Instant::now() + Duration::from_secs(6));
     }
@@ -1584,6 +1678,36 @@ mod tests {
 
     fn pack_point(x: i32, y: i32) -> LPARAM {
         LPARAM(((y as u16 as usize) << 16 | (x as u16 as usize)) as isize)
+    }
+
+    #[test]
+    fn category_label_resolves_known_and_future_ids() {
+        let state = AppState::default();
+
+        i18n::set_language(&state, Language::ZhCn);
+        assert_eq!(category_label(&state, "course_ach_5"), "西西亚之歌");
+        assert_eq!(category_label(&state, "course_ach_6"), "课题 #6");
+        assert_eq!(category_label(&state, "readable_prov_1"), "心愿原野");
+        assert_eq!(category_label(&state, "readable_prov_6"), "阅读物 #6");
+        assert_eq!(
+            category_label(&state, "record_album_1064879083"),
+            "心愿狂欢派对"
+        );
+        assert_eq!(category_label(&state, "record_album_9999999999"), "唱片");
+
+        i18n::set_language(&state, Language::EnUs);
+        assert_eq!(category_label(&state, "course_ach_5"), "Spirit of Cicia");
+        assert_eq!(category_label(&state, "course_ach_6"), "Courses #6");
+        assert_eq!(category_label(&state, "readable_prov_1"), "Wishfield");
+        assert_eq!(category_label(&state, "readable_prov_6"), "Readables #6");
+        assert_eq!(
+            category_label(&state, "record_album_1064879083"),
+            "Wish Carnival Party"
+        );
+        assert_eq!(
+            category_label(&state, "record_album_9999999999"),
+            "Record Album"
+        );
     }
 
     #[test]
@@ -1750,8 +1874,8 @@ mod tests {
         assert!(!state.main_window.borrow().graphics_failed);
         assert!(!state.main_window.borrow().closing);
 
-        // Test switching scan modes cleanly on the Main page.
-        for idx in [1usize, 2, 0] {
+        // Test switching through all 6 scan modes cleanly on the Main page.
+        for idx in [1usize, 2, 3, 4, 5, 0] {
             let (mx, my) = {
                 let mw = state.main_window.borrow();
                 let scale = mw.dpi as f32 / 96.0;
@@ -1768,16 +1892,12 @@ mod tests {
                 SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(m_lparam));
                 SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
             }
-            let expected = match idx {
-                1 => scan::ScanMode::Sketches,
-                2 => scan::ScanMode::Rejuvenate,
-                _ => scan::ScanMode::Compendium,
-            };
+            let expected = scan::ScanMode::ALL[idx];
             assert_eq!(state.scan.borrow().mode, expected);
             assert!(!state.main_window.borrow().graphics_failed);
         }
 
-        // Verify per-tab state persistence across tab switches.
+        // Verify per-tab state persistence and unified staging count across tab switches.
         {
             let mut s = state.scan.borrow_mut();
             s.switch_mode(scan::ScanMode::Rejuvenate);
@@ -1800,6 +1920,7 @@ mod tests {
             scan::Phase::Completed
         );
         assert!(state.main_window.borrow().view.has_success);
+        assert_eq!(state.main_window.borrow().view.ready_collection_count, 1);
 
         command(&state, Action::SelectMode(scan::ScanMode::Sketches));
         assert_eq!(
@@ -1808,6 +1929,9 @@ mod tests {
         );
         assert_eq!(state.main_window.borrow().view.phase, scan::Phase::Ready);
         assert!(!state.main_window.borrow().view.has_success);
+        assert_eq!(state.main_window.borrow().view.ready_collection_count, 1);
+        unsafe { SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!state.main_window.borrow().graphics_failed);
 
         command(&state, Action::SelectMode(scan::ScanMode::Rejuvenate));
         assert_eq!(
@@ -1821,6 +1945,10 @@ mod tests {
         assert!(state.main_window.borrow().view.has_success);
         assert_eq!(state.main_window.borrow().view.total, 4214);
         assert_eq!(state.main_window.borrow().view.owned, 500);
+
+        command(&state, Action::ClearMode);
+        assert_eq!(state.main_window.borrow().view.phase, scan::Phase::Ready);
+        assert_eq!(state.main_window.borrow().view.ready_collection_count, 0);
 
         // Verify the titlebar Update button is driven exclusively by app_update availability.
         state.main_window.borrow_mut().catalog_status =

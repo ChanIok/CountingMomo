@@ -275,7 +275,7 @@ fn extract_exe_from_zip(zip: &[u8]) -> Result<Vec<u8>, Error> {
         // Windows PowerShell Compress-Archive may encode entry separators as backslashes.
         let normalized_name = raw_name.replace('\\', "/");
         if normalized_name.eq_ignore_ascii_case(ZIP_EXE_ENTRY) {
-            if uncomp_size < 2 || uncomp_size > MAX_EXE_BYTES {
+            if !(2..=MAX_EXE_BYTES).contains(&uncomp_size) {
                 return Err(invalid("zip exe size out of range"));
             }
             if local_offset + 30 > zip.len() || read_u32_le(zip, local_offset) != Some(LFH_SIG) {

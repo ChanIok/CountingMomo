@@ -10,34 +10,55 @@ use crate::features::result::ExportData;
 pub enum ScanMode {
     #[default]
     Compendium,
-    Sketches,
+    Readables,
     Rejuvenate,
+    Sketches,
+    Courses,
+    Records,
 }
 
 impl ScanMode {
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 6;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Compendium,
+        Self::Readables,
+        Self::Rejuvenate,
+        Self::Sketches,
+        Self::Courses,
+        Self::Records,
+    ];
 
     pub const fn index(self) -> usize {
         match self {
             Self::Compendium => 0,
-            Self::Sketches => 1,
+            Self::Readables => 1,
             Self::Rejuvenate => 2,
+            Self::Sketches => 3,
+            Self::Courses => 4,
+            Self::Records => 5,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Compendium => "compendium",
-            Self::Sketches => "sketches",
+            Self::Readables => "readables",
             Self::Rejuvenate => "rejuvenate",
+            Self::Sketches => "sketches",
+            Self::Courses => "courses",
+            Self::Records => "records",
         }
     }
 
     pub fn from_str_opt(value: &str) -> Option<Self> {
         match value {
             "compendium" => Some(Self::Compendium),
-            "sketches" => Some(Self::Sketches),
+            "readables" => Some(Self::Readables),
             "rejuvenate" => Some(Self::Rejuvenate),
+            "sketches" => Some(Self::Sketches),
+            "courses" => Some(Self::Courses),
+            "records" => Some(Self::Records),
             _ => None,
         }
     }

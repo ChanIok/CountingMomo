@@ -574,6 +574,21 @@ fn completion_detail(state: &AppState, outcome: &Outcome) -> String {
             "scan.overlay_result.rejuvenate",
             vec![arg(clothes.len())],
         ),
+        ExportData::Courses(courses) => i18n::tr_with(
+            state,
+            "scan.overlay_result.courses",
+            vec![arg(courses.len())],
+        ),
+        ExportData::Readables(readables) => i18n::tr_with(
+            state,
+            "scan.overlay_result.readables",
+            vec![arg(readables.len())],
+        ),
+        ExportData::Records(records) => i18n::tr_with(
+            state,
+            "scan.overlay_result.records",
+            vec![arg(records.len())],
+        ),
     }
 }
 
@@ -613,6 +628,11 @@ pub fn refresh(state: &AppState, finished: bool) {
         };
         (mode, sw.last_status)
     };
+    if !active && last_status == Phase::Completed && state.result.borrow().get(toast_mode).is_none()
+    {
+        hide(state);
+        return;
+    }
     let (phase, progress, hotkey_registered, stop_key, session_error) = {
         let s = state.scan.borrow();
         let phase = if active { s.phase } else { last_status };
@@ -624,14 +644,14 @@ pub fn refresh(state: &AppState, finished: bool) {
             s.sessions[toast_mode.index()].message.clone(),
         )
     };
-    let copied = state.main_window.borrow().copied_mode == Some(toast_mode);
+    let copied = state.main_window.borrow().is_copied_for(toast_mode);
 
     let collecting = phase == Phase::Running
         && progress.stage == Stage::Collecting
         && !progress.category.is_empty();
     let title = match phase {
         Phase::Stopping => i18n::tr(state, "scan.stage.finishing"),
-        Phase::Running if collecting => i18n::tr(state, &format!("category.{}", progress.category)),
+        Phase::Running if collecting => main_window::category_label(state, &progress.category),
         Phase::Running => stage_text(state, progress.stage),
         Phase::Completed => i18n::tr(state, "scan.completed"),
         Phase::Stopped => i18n::tr(state, "scan.stopped"),
@@ -782,6 +802,15 @@ mod tests {
             completion_detail(&state, &outcome),
             "已记录 2 件服装的焕新等级"
         );
+
+        outcome.export = ExportData::Courses([("101".into(), 2), ("102".into(), 1)].into());
+        assert_eq!(completion_detail(&state, &outcome), "已记录 2 项搭配师课题");
+
+        outcome.export = ExportData::Readables(vec!["a".into(), "b".into(), "c".into()]);
+        assert_eq!(completion_detail(&state, &outcome), "识别到 3 份阅读物");
+
+        outcome.export = ExportData::Records(vec![1, 2, 3, 4]);
+        assert_eq!(completion_detail(&state, &outcome), "识别到 4 张唱片");
 
         outcome.warning = error("error.scan.sanity_warning_generic");
         assert_eq!(

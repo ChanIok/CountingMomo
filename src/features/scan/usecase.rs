@@ -105,7 +105,7 @@ pub fn start(state: &AppState) {
     {
         let mut mw = state.main_window.borrow_mut();
         mw.notice = Error::default();
-        mw.copied_mode = None;
+        mw.copied = main_window::CopiedTarget::None;
         mw.page = main_window::Page::Main;
         mw.scroll_y = 0.0;
         mw.wheel_delta = 0;
@@ -206,11 +206,13 @@ pub fn consume_updates(state: &AppState) {
             main_window::close(state);
             return;
         }
-        status_window::refresh(state, true);
+        status_window::hide(state);
         if outcome_mode != ScanMode::Compendium {
             main_window::refresh_catalog_status(state);
             catalog::update::sync_pending_from_disk(state);
         }
+        main_window::show(state);
+        return;
     } else if running(state) {
         status_window::refresh(state, false);
     }
