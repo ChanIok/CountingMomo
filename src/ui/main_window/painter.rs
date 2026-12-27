@@ -1021,13 +1021,12 @@ pub fn paint(state: &AppState) -> Result<(), Error> {
                                     if layout.summary_card.right > layout.summary_card.left {
                                         let card = layout.summary_card;
                                         drawing::fill(target, card, colors.sub, radius::CONTAINER);
-                                        let hint_key = if view.ready_collection_count
-                                            >= ScanMode::COUNT
-                                        {
-                                            "bundle.staging_complete"
-                                        } else {
-                                            "bundle.staging_hint"
-                                        };
+                                        let hint_key =
+                                            if view.ready_collection_count >= ScanMode::COUNT {
+                                                "bundle.staging_complete"
+                                            } else {
+                                                "bundle.staging_hint"
+                                            };
                                         let hint = i18n::tr(state, hint_key);
                                         drawing::text_single_line(
                                             state,
