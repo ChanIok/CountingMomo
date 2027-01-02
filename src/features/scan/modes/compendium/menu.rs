@@ -204,7 +204,11 @@ fn park(ctx: &ScanContext) -> Result<(), Error> {
     )
 }
 
-fn send_input(ctx: &ScanContext, point: Point, notches: i32) -> Result<i64, Error> {
+fn send_menu_input(
+    ctx: &ScanContext,
+    point: Point,
+    action: impl FnOnce() -> Result<(), Error>,
+) -> Result<i64, Error> {
     window::position_pointer(
         &*ctx.control,
         &ctx.target,
@@ -214,60 +218,39 @@ fn send_input(ctx: &ScanContext, point: Point, notches: i32) -> Result<i64, Erro
         },
     )?;
     pause(ctx, HOVER_SECONDS)?;
-    if notches != 0 {
-        window::wheel(&*ctx.control, &ctx.target, notches)?;
-    } else {
-        window::click(&*ctx.control, &ctx.target)?;
-    }
+    action()?;
     pause(ctx, PARK_DELAY_SECONDS)?;
     park(ctx)?;
     Ok(capture::source_time())
 }
 
-fn send_wheel_steps(ctx: &ScanContext, point: Point, notches: i32) -> Result<i64, Error> {
-    if notches == 0 || !(-window::MAX_WHEEL_NOTCHES..=window::MAX_WHEEL_NOTCHES).contains(&notches)
-    {
+fn send_click(ctx: &ScanContext, point: Point) -> Result<i64, Error> {
+    send_menu_input(ctx, point, || window::click(&*ctx.control, &ctx.target))
+}
+
+fn wheel_steps(notches: i32) -> Result<impl Iterator<Item = i32>, Error> {
+    let count = notches.unsigned_abs();
+    if !(1..=window::MAX_WHEEL_NOTCHES as u32).contains(&count) {
         return Err(with_detail(
             error("error.unexpected"),
             "invalid_wheel_amount",
         ));
     }
-    window::position_pointer(
-        &*ctx.control,
-        &ctx.target,
-        POINT {
-            x: point.x,
-            y: point.y,
-        },
-    )?;
-    pause(ctx, HOVER_SECONDS)?;
-
-    let step = if notches > 0 { 1 } else { -1 };
-    let count = notches.abs();
-    for i in 0..count {
-        window::wheel(&*ctx.control, &ctx.target, step)?;
-        if WHEEL_STEP_INTERVAL > 0.0 && i + 1 < count {
-            pause(ctx, WHEEL_STEP_INTERVAL)?;
-        }
-    }
-
-    pause(ctx, PARK_DELAY_SECONDS)?;
-    park(ctx)?;
-    Ok(capture::source_time())
+    Ok(std::iter::repeat_n(notches.signum(), count as usize))
 }
 
 fn send_scroll(ctx: &ScanContext, point: Point, notches: i32) -> Result<i64, Error> {
-    if notches == 0 {
-        return Err(with_detail(
-            error("error.unexpected"),
-            "invalid_wheel_amount",
-        ));
-    }
-    if notches < 0 {
-        send_wheel_steps(ctx, point, notches)
-    } else {
-        send_input(ctx, point, notches)
-    }
+    // Large wheel deltas can leave menu hit targets out of sync with the visible icons.
+    let steps = wheel_steps(notches)?;
+    send_menu_input(ctx, point, || {
+        for (i, step) in steps.enumerate() {
+            if i > 0 {
+                pause(ctx, WHEEL_STEP_INTERVAL)?;
+            }
+            window::wheel(&*ctx.control, &ctx.target, step)?;
+        }
+        Ok(())
+    })
 }
 
 fn navigation_error(reason: &str) -> Error {
@@ -542,7 +525,7 @@ fn click_root_row(ctx: &mut ScanContext, menu: &mut MenuState, row: usize) -> Re
     if point.y - ROOT_HALF_SIZE < MENU_RECT[1] || point.y + ROOT_HALF_SIZE >= MENU_RECT[3] {
         return Err(navigation_error("click_root_row: point outside menu"));
     }
-    let sent = send_input(ctx, point, 0)?;
+    let sent = send_click(ctx, point)?;
     wait_navigation_any(ctx, menu, sent)?;
     Ok(())
 }
@@ -810,7 +793,7 @@ pub fn open_group(ctx: &mut ScanContext, menu: &mut MenuState, group: &Group) ->
 
     let matched = seek(ctx, menu, group, entry, 1, true)?;
     ctx.set_navigation_stage(format!("opening {}", group.definition.id));
-    let sent = send_input(ctx, matched.point, 0)?;
+    let sent = send_click(ctx, matched.point)?;
 
     let catalog = menu.catalog.clone();
     wait_navigation(
@@ -914,7 +897,7 @@ pub fn visit(
         false,
     );
     if !already_selected {
-        let sent = send_input(ctx, matched.point, 0)?;
+        let sent = send_click(ctx, matched.point)?;
         wait_navigation(
             ctx,
             menu,
@@ -944,6 +927,24 @@ mod tests {
     use super::*;
     use crate::core::i18n;
     use crate::utils::apartment::Apartment;
+
+    #[test]
+    fn menu_scroll_preserves_distance_in_single_notch_steps() {
+        for notches in [1, -1, 12, -RESET_NOTCHES, window::MAX_WHEEL_NOTCHES] {
+            let steps = wheel_steps(notches).unwrap().collect::<Vec<_>>();
+            assert!(steps.iter().all(|step| step.abs() == 1));
+            assert_eq!(steps.len(), notches.unsigned_abs() as usize);
+            assert_eq!(steps.iter().sum::<i32>(), notches);
+        }
+    }
+
+    #[test]
+    fn menu_scroll_rejects_zero_and_out_of_range_counts() {
+        let excess = window::MAX_WHEEL_NOTCHES + 1;
+        for notches in [0, excess, -excess, i32::MIN] {
+            assert!(wheel_steps(notches).is_err());
+        }
+    }
 
     #[test]
     fn clothing_highlight_uses_frame_edges_not_icon_brightness() {
